@@ -1,6 +1,6 @@
 use std::fmt::{self, Display};
 
-use bunce::{Atom, Combinator, Node, ParserSet, UnicodePattern};
+use bunce::{Atom, Combinator, Event, Interpreter, Node, ParserSet, Program, Span, UnicodePattern};
 
 /// All 46 rules defined in `fluent.ebnf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -694,4 +694,104 @@ fn fluent_ebnf_unicode_escape_and_any_char_use_unicode_atoms() {
     assert!(rendered.contains("entry: Resource"));
     assert!(rendered.contains("Message :="));
     assert!(rendered.contains("unicode_escape :="));
+}
+
+#[test]
+fn interpreter_parses_fluent_example_file() {
+    let input = include_str!("fluent_example.ftl");
+    let program: Interpreter<FluentRule> = build_fluent_parser_set()
+        .into_program()
+        .expect("Fluent grammar should compile");
+
+    let events: Vec<Event<FluentRule>> = program
+        .run(input.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .expect("fluent_example.ftl should parse cleanly");
+
+    // Root Resource spans the entire file.
+    assert_eq!(
+        events.first(),
+        Some(&Event::Enter {
+            rule: FluentRule::Resource,
+            location: 0,
+        })
+    );
+    assert_eq!(
+        events.last(),
+        Some(&Event::Exit {
+            rule: FluentRule::Resource,
+            span: Span::new(0, input.len()),
+        })
+    );
+
+    // Every Enter/Exit pair is properly nested and balanced.
+    let mut stack = Vec::new();
+    for event in &events {
+        match event {
+            Event::Enter { rule, .. } => stack.push(*rule),
+            Event::Exit { rule, .. } => {
+                assert_eq!(stack.pop(), Some(*rule), "mismatched Exit for {rule}");
+            }
+            Event::Token { span } => {
+                assert!(span.slice_str(input).is_some(), "invalid token span {span}");
+            }
+        }
+    }
+    assert!(stack.is_empty(), "unclosed rules remaining: {stack:?}");
+
+    // Helper to extract matched slices for all Exit events of a given rule.
+    let rule_slices = |target: FluentRule| -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Exit { rule, span } if *rule == target => span.slice_str(input),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // No Junk should be produced — every line is valid Fluent syntax.
+    assert!(
+        rule_slices(FluentRule::Junk).is_empty(),
+        "unexpected Junk entries: {:?}",
+        rule_slices(FluentRule::Junk)
+    );
+
+    // Silent whitespace rules must never be emitted.
+    for silent in [
+        FluentRule::BlankInline,
+        FluentRule::LineEnd,
+        FluentRule::BlankBlock,
+        FluentRule::Blank,
+    ] {
+        assert!(
+            rule_slices(silent).is_empty(),
+            "silent rule {silent} should not appear in output"
+        );
+    }
+
+    // Two comments and two messages.
+    assert_eq!(rule_slices(FluentRule::CommentLine).len(), 2);
+    assert_eq!(rule_slices(FluentRule::Message).len(), 2);
+
+    // Two select expressions with 3 regular variants and 2 default variants.
+    assert_eq!(rule_slices(FluentRule::SelectExpression).len(), 2);
+    assert_eq!(rule_slices(FluentRule::Variant).len(), 3);
+    assert_eq!(rule_slices(FluentRule::DefaultVariant).len(), 2);
+    assert_eq!(
+        rule_slices(FluentRule::VariantKey),
+        vec!["[one]", "[other]", "[male]", "[female]", "[other]"]
+    );
+
+    // Variable references across both messages.
+    assert_eq!(
+        rule_slices(FluentRule::VariableReference),
+        vec![
+            "$userName",
+            "$userName",
+            "$photoCount",
+            "$photoCount",
+            "$userGender",
+        ]
+    );
 }

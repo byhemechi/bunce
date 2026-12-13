@@ -13,7 +13,9 @@
 - `src/parser_set.rs` — `ParserSet<N>`, `ValidationError<N>`, grammar validation, and `into_program`.
 - `src/program.rs` — `Program<N>` trait for backend programs constructed from a `ParserSet<N>`.
 - `src/output.rs` — `Location`, `Span`, `Event<N>`, and the fallible `ProgramOutput<N>` iterator trait.
-- `tests/fluent_ebnf.rs` — Integration test modeling the full 46-rule Fluent (FTL) EBNF grammar using `ParserSet<FluentRule>`.
+- `src/interpreter.rs` — `Interpreter<N>` backtracking PEG backend implementing `Program<N>`, plus `InterpreterOutput<N>`, `CompileError<N>`, and `ParseError`.
+- `tests/fluent_ebnf.rs` — Integration test modeling the full 46-rule Fluent (FTL) EBNF grammar using `ParserSet<FluentRule>` and parsing `tests/fluent_example.ftl` via `Interpreter`.
+- `tests/fluent_example.ftl` — Example Fluent (FTL) input file used to test the `Interpreter`.
 
 ## Core Architecture
 
