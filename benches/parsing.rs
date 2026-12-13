@@ -6,7 +6,7 @@ use std::hint::black_box;
 use std::path::Path;
 
 #[cfg(feature = "cranelift")]
-use bunce::JitCompiler;
+use bunce::{JitCompiler, OptLevel};
 use bunce::{Compiler, InterpreterCompiler, Program, ProgramOutput};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use fluent::build_fluent_parser_set;
@@ -225,10 +225,238 @@ fn bench_compile_fluent(c: &mut Criterion) {
     group.finish();
 }
 
+#[cfg(feature = "cranelift")]
+fn bench_jit_opt_levels(c: &mut Criterion) {
+    let contexts = load_contexts();
+    let (_, browser_files) = contexts
+        .iter()
+        .find(|(name, _)| *name == "browser")
+        .expect("browser context exists");
+    let total_bytes: usize = browser_files.iter().map(Vec::len).sum();
+    let parser_set = build_fluent_parser_set();
+
+    let levels = [
+        ("none", OptLevel::None),
+        ("speed", OptLevel::Speed),
+        ("speed_and_size", OptLevel::SpeedAndSize),
+    ];
+
+    let mut parse_group = c.benchmark_group("jit_opt_levels_browser");
+    parse_group.throughput(Throughput::Bytes(total_bytes as u64));
+    for (label, level) in levels {
+        let jit = JitCompiler::new()
+            .with_opt_level(level)
+            .compile(parser_set.clone())
+            .expect("JIT compile");
+        parse_group.bench_with_input(BenchmarkId::new("events", label), browser_files, |b, ctx| {
+            b.iter(|| {
+                let mut total = 0usize;
+                for file in ctx {
+                    total += jit.run(black_box(file.as_slice())).count();
+                }
+                black_box(total)
+            });
+        });
+        parse_group.bench_with_input(BenchmarkId::new("tree", label), browser_files, |b, ctx| {
+            b.iter(|| {
+                for file in ctx {
+                    let tree = jit
+                        .run(black_box(file.as_slice()))
+                        .into_tree()
+                        .expect("valid Fluent tree");
+                    black_box(tree);
+                }
+            });
+        });
+    }
+    parse_group.finish();
+
+    let (_, prefs_files) = contexts
+        .iter()
+        .find(|(name, _)| *name == "preferences")
+        .expect("preferences context exists");
+    let prefs_bytes: usize = prefs_files.iter().map(Vec::len).sum();
+    let interp = InterpreterCompiler
+        .compile(parser_set.clone())
+        .expect("interpreter compile");
+
+    let mut prefs_group = c.benchmark_group("jit_opt_levels_preferences");
+    prefs_group.throughput(Throughput::Bytes(prefs_bytes as u64));
+    prefs_group.bench_with_input(
+        BenchmarkId::new("events", "interpreter"),
+        prefs_files,
+        |b, ctx| {
+            b.iter(|| {
+                let mut total = 0usize;
+                for file in ctx {
+                    total += interp.run(black_box(file.as_slice())).count();
+                }
+                black_box(total)
+            });
+        },
+    );
+    prefs_group.bench_with_input(
+        BenchmarkId::new("tree", "interpreter"),
+        prefs_files,
+        |b, ctx| {
+            b.iter(|| {
+                for file in ctx {
+                    let tree = interp
+                        .run(black_box(file.as_slice()))
+                        .into_tree()
+                        .expect("valid Fluent tree");
+                    black_box(tree);
+                }
+            });
+        },
+    );
+    for (label, level) in levels {
+        let jit = JitCompiler::new()
+            .with_opt_level(level)
+            .compile(parser_set.clone())
+            .expect("JIT compile");
+        prefs_group.bench_with_input(BenchmarkId::new("events", label), prefs_files, |b, ctx| {
+            b.iter(|| {
+                let mut total = 0usize;
+                for file in ctx {
+                    total += jit.run(black_box(file.as_slice())).count();
+                }
+                black_box(total)
+            });
+        });
+        prefs_group.bench_with_input(BenchmarkId::new("tree", label), prefs_files, |b, ctx| {
+            b.iter(|| {
+                for file in ctx {
+                    let tree = jit
+                        .run(black_box(file.as_slice()))
+                        .into_tree()
+                        .expect("valid Fluent tree");
+                    black_box(tree);
+                }
+            });
+        });
+    }
+    prefs_group.finish();
+
+    let mut compile_group = c.benchmark_group("jit_opt_levels_compile");
+    for (label, level) in levels {
+        let compiler = JitCompiler::new().with_opt_level(level);
+        compile_group.bench_function(label, |b| {
+            b.iter(|| {
+                let program = compiler
+                    .compile(black_box(parser_set.clone()))
+                    .expect("JIT compile");
+                black_box(program)
+            });
+        });
+    }
+    compile_group.finish();
+}
+
+#[cfg(not(feature = "cranelift"))]
+fn bench_jit_opt_levels(_c: &mut Criterion) {}
+
+#[cfg(feature = "cranelift")]
+fn bench_ebnf_fluent(c: &mut Criterion) {
+    let fluent_ebnf = include_str!("../tests/fluent.ebnf");
+    let contexts = load_contexts();
+    let (_, browser_files) = contexts
+        .iter()
+        .find(|(name, _)| *name == "browser")
+        .expect("browser context exists");
+    let total_bytes: usize = browser_files.iter().map(Vec::len).sum();
+
+    let interp = bunce::ebnf::compile(fluent_ebnf, &InterpreterCompiler)
+        .expect("Fluent EBNF should compile for interpreter");
+    let jit = bunce::ebnf::compile(fluent_ebnf, &JitCompiler::new())
+        .expect("Fluent EBNF should JIT-compile");
+
+    let mut group = c.benchmark_group("ebnf_fluent_browser");
+    group.throughput(Throughput::Bytes(total_bytes as u64));
+
+    group.bench_with_input(
+        BenchmarkId::new("events", "interpreter"),
+        browser_files,
+        |b, ctx| {
+            b.iter(|| {
+                let mut total = 0usize;
+                for file in ctx {
+                    total += interp.run(black_box(file.as_slice())).count();
+                }
+                black_box(total)
+            });
+        },
+    );
+    group.bench_with_input(
+        BenchmarkId::new("events", "cranelift_jit"),
+        browser_files,
+        |b, ctx| {
+            b.iter(|| {
+                let mut total = 0usize;
+                for file in ctx {
+                    total += jit.run(black_box(file.as_slice())).count();
+                }
+                black_box(total)
+            });
+        },
+    );
+    group.bench_with_input(
+        BenchmarkId::new("tree", "interpreter"),
+        browser_files,
+        |b, ctx| {
+            b.iter(|| {
+                for file in ctx {
+                    let tree = interp
+                        .run(black_box(file.as_slice()))
+                        .into_tree()
+                        .expect("valid Fluent tree");
+                    black_box(tree);
+                }
+            });
+        },
+    );
+    group.bench_with_input(
+        BenchmarkId::new("tree", "cranelift_jit"),
+        browser_files,
+        |b, ctx| {
+            b.iter(|| {
+                for file in ctx {
+                    let tree = jit
+                        .run(black_box(file.as_slice()))
+                        .into_tree()
+                        .expect("valid Fluent tree");
+                    black_box(tree);
+                }
+            });
+        },
+    );
+
+    group.finish();
+}
+
+#[cfg(not(feature = "cranelift"))]
+fn bench_ebnf_fluent(_c: &mut Criterion) {}
+
+fn bench_ebnf_parse(c: &mut Criterion) {
+    let fluent_ebnf = include_str!("../tests/fluent.ebnf");
+    let mut group = c.benchmark_group("ebnf_parse_fluent");
+    group.throughput(Throughput::Bytes(fluent_ebnf.len() as u64));
+    group.bench_function("parse", |b| {
+        b.iter(|| {
+            let set = bunce::ebnf::parse(black_box(fluent_ebnf)).expect("valid Fluent EBNF");
+            black_box(set)
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_parse_resource,
     bench_parse_ctx,
-    bench_compile_fluent
+    bench_compile_fluent,
+    bench_jit_opt_levels,
+    bench_ebnf_fluent,
+    bench_ebnf_parse
 );
 criterion_main!(benches);
