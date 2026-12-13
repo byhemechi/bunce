@@ -1,6 +1,6 @@
+use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Display};
 use std::hash::Hash;
-use std::vec::IntoIter;
 
 use crate::atom::{Atom, BytePattern, UnicodePattern};
 use crate::combinator::{Combinator, Node};
@@ -23,7 +23,11 @@ impl<N: Display + Hash> Display for CompileError<N> {
         match self {
             CompileError::NoEntry => write!(f, "parser set has no entry rule configured"),
             CompileError::Validation(errors) => {
-                write!(f, "parser set validation failed with {} error(s)", errors.len())
+                write!(
+                    f,
+                    "parser set validation failed with {} error(s)",
+                    errors.len()
+                )
             }
         }
     }
@@ -62,6 +66,9 @@ impl std::error::Error for ParseError {}
 pub struct Interpreter<N: Display + Hash> {
     parser: ParserSet<N>,
     entry: N,
+    entry_id: usize,
+    rule_names: Vec<N>,
+    compiled_rules: Vec<Node<usize>>,
 }
 
 impl<N: Display + Hash> Interpreter<N> {
@@ -76,24 +83,6 @@ impl<N: Display + Hash> Interpreter<N> {
     }
 }
 
-/// Iterator of span and enter/exit [`Event`]s produced by [`Interpreter::run`].
-#[derive(Debug)]
-pub struct InterpreterOutput<N: Display + Hash> {
-    events: IntoIter<Result<Event<N>, ParseError>>,
-}
-
-impl<N: Display + Hash> Iterator for InterpreterOutput<N> {
-    type Item = Result<Event<N>, ParseError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.events.next()
-    }
-}
-
-impl<N: Display + Hash> ProgramOutput<N> for InterpreterOutput<N> {
-    type Error = ParseError;
-}
-
 /// Compiler that validates a [`ParserSet`] and constructs an [`Interpreter`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct InterpreterCompiler;
@@ -105,6 +94,56 @@ impl InterpreterCompiler {
     }
 }
 
+fn lower_node<N: Display + Hash + Eq>(
+    node: &Node<N>,
+    rule_ids: &HashMap<N, usize>,
+) -> Node<usize> {
+    let kind = match &node.kind {
+        Combinator::Empty => Combinator::Empty,
+        Combinator::Eof => Combinator::Eof,
+        Combinator::Atom(atom) => Combinator::Atom(atom.clone()),
+        Combinator::RuleRef(name) => Combinator::RuleRef(rule_ids[name]),
+        Combinator::Sequence(children) => {
+            Combinator::Sequence(children.iter().map(|c| lower_node(c, rule_ids)).collect())
+        }
+        Combinator::Choice(branches) => {
+            Combinator::Choice(branches.iter().map(|b| lower_node(b, rule_ids)).collect())
+        }
+        Combinator::Optional(inner) => Combinator::Optional(Box::new(lower_node(inner, rule_ids))),
+        Combinator::ZeroOrMore(inner) => {
+            Combinator::ZeroOrMore(Box::new(lower_node(inner, rule_ids)))
+        }
+        Combinator::OneOrMore(inner) => {
+            Combinator::OneOrMore(Box::new(lower_node(inner, rule_ids)))
+        }
+        Combinator::Repeat { node, min, max } => Combinator::Repeat {
+            node: Box::new(lower_node(node, rule_ids)),
+            min: *min,
+            max: *max,
+        },
+        Combinator::And(inner) => Combinator::And(Box::new(lower_node(inner, rule_ids))),
+        Combinator::Not(inner) => Combinator::Not(Box::new(lower_node(inner, rule_ids))),
+        Combinator::Eventually(target) => {
+            Combinator::Eventually(Box::new(lower_node(target, rule_ids)))
+        }
+        Combinator::RepeatUntil { node, until } => Combinator::RepeatUntil {
+            node: Box::new(lower_node(node, rule_ids)),
+            until: Box::new(lower_node(until, rule_ids)),
+        },
+        Combinator::Recognize(inner) => {
+            Combinator::Recognize(Box::new(lower_node(inner, rule_ids)))
+        }
+        Combinator::Label { node, label } => Combinator::Label {
+            node: Box::new(lower_node(node, rule_ids)),
+            label: label.clone(),
+        },
+    };
+    Node {
+        kind,
+        exported: node.exported,
+    }
+}
+
 impl<N: Display + Hash + Eq + Clone> Compiler<N> for InterpreterCompiler {
     type Program = Interpreter<N>;
     type Error = CompileError<N>;
@@ -112,60 +151,148 @@ impl<N: Display + Hash + Eq + Clone> Compiler<N> for InterpreterCompiler {
     fn compile(&self, parser: ParserSet<N>) -> Result<Self::Program, Self::Error> {
         parser.validate().map_err(CompileError::Validation)?;
         let entry = parser.entry().cloned().ok_or(CompileError::NoEntry)?;
-        Ok(Interpreter { parser, entry })
+
+        let mut rule_names = Vec::with_capacity(parser.len());
+        let mut rule_ids = HashMap::with_capacity(parser.len());
+        for (idx, (name, _)) in parser.rules().enumerate() {
+            rule_names.push(name.clone());
+            rule_ids.insert(name.clone(), idx);
+        }
+
+        let mut compiled_rules = Vec::with_capacity(rule_names.len());
+        for name in &rule_names {
+            let node = parser.get_rule(name).expect("validated rule exists");
+            compiled_rules.push(lower_node(node, &rule_ids));
+        }
+
+        let entry_id = rule_ids[&entry];
+        Ok(Interpreter {
+            parser,
+            entry,
+            entry_id,
+            rule_names,
+            compiled_rules,
+        })
     }
 }
 
 impl<N: Display + Hash + Eq + Clone> Program<N> for Interpreter<N> {
     type Output<'a>
-        = InterpreterOutput<N>
+        = InterpreterOutput<'a, N>
     where
         Self: 'a;
 
     fn run<'a>(&'a self, input: &'a [u8]) -> Self::Output<'a> {
-        let mut runner = Runner {
-            parser: &self.parser,
+        let mut output = InterpreterOutput {
+            rule_names: &self.rule_names,
+            rules: &self.compiled_rules,
             input,
-            events: Vec::new(),
+            stack: Vec::new(),
+            ready: VecDeque::new(),
+            speculative: Vec::new(),
             furthest_error: 0,
             expected: Vec::new(),
-            in_negative_lookahead: false,
+            in_negative_lookahead: 0,
+            pending_result: None,
+            finished: false,
         };
-
-        let result = runner.eval_rule(&self.entry, 0, true);
-        let items = match result {
-            Some(_) => runner.events.into_iter().map(Ok).collect(),
-            None => vec![Err(ParseError {
-                location: runner.furthest_error,
-                expected: runner.expected,
-            })],
-        };
-
-        InterpreterOutput {
-            events: items.into_iter(),
-        }
+        output.enter_rule(self.entry_id, 0, true);
+        output
     }
 }
 
-struct Runner<'a, N: Display + Hash> {
-    parser: &'a ParserSet<N>,
+/// Pull-based streaming iterator of span and enter/exit [`Event`]s produced by [`Interpreter::run`].
+///
+/// Committed events are yielded incrementally as soon as no active backtracking frame can roll
+/// them back, while speculative subtrees run recursively for low overhead.
+pub struct InterpreterOutput<'a, N: Display + Hash> {
+    rule_names: &'a [N],
+    rules: &'a [Node<usize>],
     input: &'a [u8],
-    events: Vec<Event<N>>,
+    stack: Vec<Frame<'a>>,
+    ready: VecDeque<Result<Event<N>, ParseError>>,
+    speculative: Vec<Event<N>>,
     furthest_error: Location,
     expected: Vec<String>,
-    in_negative_lookahead: bool,
+    in_negative_lookahead: usize,
+    pending_result: Option<Option<Location>>,
+    finished: bool,
 }
 
-impl<'a, N: Display + Hash + Eq + Clone> Runner<'a, N> {
+impl<N: Display + Hash + fmt::Debug> fmt::Debug for InterpreterOutput<'_, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InterpreterOutput")
+            .field("ready_len", &self.ready.len())
+            .field("speculative_len", &self.speculative.len())
+            .field("finished", &self.finished)
+            .finish()
+    }
+}
+
+enum Frame<'a> {
+    Rule {
+        rule_id: usize,
+        start: Location,
+        emit_rule: bool,
+    },
+    Sequence {
+        children: &'a [Node<usize>],
+        next_idx: usize,
+        emit: bool,
+    },
+    ZeroOrMore {
+        inner: &'a Node<usize>,
+        cursor: Location,
+        emit: bool,
+    },
+    OneOrMoreFirst {
+        inner: &'a Node<usize>,
+        start: Location,
+        emit: bool,
+    },
+    RepeatMin {
+        node: &'a Node<usize>,
+        min: usize,
+        max: Option<usize>,
+        count: usize,
+        emit: bool,
+    },
+    RepeatOpt {
+        node: &'a Node<usize>,
+        remaining: Option<usize>,
+        cursor: Location,
+        emit: bool,
+    },
+    RepeatUntil {
+        node: &'a Node<usize>,
+        until: &'a Node<usize>,
+        cursor: Location,
+        emit: bool,
+    },
+    Label {
+        pos: Location,
+        label: &'a str,
+    },
+}
+
+impl<'a, N: Display + Hash + Eq + Clone> InterpreterOutput<'a, N> {
+    #[inline]
+    fn flush_speculative(&mut self) {
+        for ev in self.speculative.drain(..) {
+            self.ready.push_back(Ok(ev));
+        }
+    }
+
+    #[inline]
     fn record_failure(&mut self, pos: Location) {
-        if !self.in_negative_lookahead && pos > self.furthest_error {
+        if self.in_negative_lookahead == 0 && pos > self.furthest_error {
             self.furthest_error = pos;
             self.expected.clear();
         }
     }
 
     fn record_labeled_failure(&mut self, pos: Location, label: &str) {
-        if self.in_negative_lookahead {
+        if self.in_negative_lookahead != 0 {
             return;
         }
         if pos > self.furthest_error {
@@ -177,42 +304,503 @@ impl<'a, N: Display + Hash + Eq + Clone> Runner<'a, N> {
         }
     }
 
-    fn eval_rule(&mut self, name: &N, pos: Location, emit: bool) -> Option<Location> {
-        let node = self.parser.get_rule(name)?;
+    // -----------------------------------------------------------------------
+    // Committed streaming spine (backtrack_depth == 0)
+    // -----------------------------------------------------------------------
+
+    fn enter_rule(&mut self, rule_id: usize, pos: Location, emit: bool) {
+        let node = &self.rules[rule_id];
         let emit_rule = emit && node.exported;
-        let saved_events = self.events.len();
+        if emit_rule {
+            self.ready.push_back(Ok(Event::Enter {
+                rule: self.rule_names[rule_id].clone(),
+                location: pos,
+            }));
+        }
+        self.stack.push(Frame::Rule {
+            rule_id,
+            start: pos,
+            emit_rule,
+        });
+        self.enter_combinator(&node.kind, pos, emit_rule);
+    }
+
+    fn enter_node(&mut self, node: &'a Node<usize>, pos: Location, emit: bool) {
+        let child_emit = emit && node.exported;
+        if !child_emit {
+            let res = self.eval_combinator_sync(&node.kind, pos, false);
+            self.pending_result = Some(res);
+            return;
+        }
+        self.enter_combinator(&node.kind, pos, true);
+    }
+
+    fn enter_combinator(&mut self, combinator: &'a Combinator<usize>, pos: Location, emit: bool) {
+        match combinator {
+            Combinator::Empty => {
+                self.pending_result = Some(Some(pos));
+            }
+            Combinator::Eof => {
+                if pos == self.input.len() {
+                    self.pending_result = Some(Some(pos));
+                } else {
+                    self.record_failure(pos);
+                    self.pending_result = Some(None);
+                }
+            }
+            Combinator::Atom(atom) => match self.match_atom(atom, pos) {
+                Some(end) => {
+                    if emit {
+                        self.ready.push_back(Ok(Event::Token {
+                            span: Span::new(pos, end),
+                        }));
+                    }
+                    self.pending_result = Some(Some(end));
+                }
+                None => {
+                    self.record_failure(pos);
+                    self.pending_result = Some(None);
+                }
+            },
+            Combinator::RuleRef(target_id) => {
+                self.enter_rule(*target_id, pos, emit);
+            }
+            Combinator::Sequence(children) => {
+                if children.is_empty() {
+                    self.pending_result = Some(Some(pos));
+                    return;
+                }
+                self.stack.push(Frame::Sequence {
+                    children,
+                    next_idx: 1,
+                    emit,
+                });
+                self.enter_node(&children[0], pos, emit);
+            }
+            Combinator::Choice(branches) => {
+                if branches.is_empty() {
+                    self.pending_result = Some(None);
+                    return;
+                }
+                // Speculative prefix branches run recursively; only the last branch streams directly.
+                for branch in &branches[..branches.len() - 1] {
+                    self.speculative.clear();
+                    if let Some(end) = self.eval_node_sync(branch, pos, emit) {
+                        self.flush_speculative();
+                        self.pending_result = Some(Some(end));
+                        return;
+                    }
+                    self.speculative.clear();
+                }
+                self.enter_node(&branches[branches.len() - 1], pos, emit);
+            }
+            Combinator::Optional(inner) => {
+                self.speculative.clear();
+                match self.eval_node_sync(inner, pos, emit) {
+                    Some(end) => {
+                        self.flush_speculative();
+                        self.pending_result = Some(Some(end));
+                    }
+                    None => {
+                        self.speculative.clear();
+                        self.pending_result = Some(Some(pos));
+                    }
+                }
+            }
+            Combinator::ZeroOrMore(inner) => {
+                self.speculative.clear();
+                match self.eval_node_sync(inner, pos, emit) {
+                    Some(next) if next > pos => {
+                        self.flush_speculative();
+                        self.stack.push(Frame::ZeroOrMore {
+                            inner,
+                            cursor: next,
+                            emit,
+                        });
+                    }
+                    _ => {
+                        self.speculative.clear();
+                        self.pending_result = Some(Some(pos));
+                    }
+                }
+            }
+            Combinator::OneOrMore(inner) => {
+                self.stack.push(Frame::OneOrMoreFirst {
+                    inner,
+                    start: pos,
+                    emit,
+                });
+                self.enter_node(inner, pos, emit);
+            }
+            Combinator::Repeat { node, min, max } => {
+                if *min == 0 {
+                    match *max {
+                        Some(0) => {
+                            self.pending_result = Some(Some(pos));
+                        }
+                        remaining => {
+                            self.speculative.clear();
+                            match self.eval_node_sync(node, pos, emit) {
+                                Some(next) if next > pos => {
+                                    self.flush_speculative();
+                                    let next_rem = remaining.map(|r| r - 1);
+                                    if next_rem == Some(0) {
+                                        self.pending_result = Some(Some(next));
+                                    } else {
+                                        self.stack.push(Frame::RepeatOpt {
+                                            node,
+                                            remaining: next_rem,
+                                            cursor: next,
+                                            emit,
+                                        });
+                                    }
+                                }
+                                _ => {
+                                    self.speculative.clear();
+                                    self.pending_result = Some(Some(pos));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    self.stack.push(Frame::RepeatMin {
+                        node,
+                        min: *min,
+                        max: *max,
+                        count: 0,
+                        emit,
+                    });
+                    self.enter_node(node, pos, emit);
+                }
+            }
+            Combinator::And(inner) => {
+                let matched = self.eval_node_sync(inner, pos, false).is_some();
+                self.pending_result = Some(if matched { Some(pos) } else { None });
+            }
+            Combinator::Not(inner) => {
+                self.in_negative_lookahead += 1;
+                let matched = self.eval_node_sync(inner, pos, false).is_some();
+                self.in_negative_lookahead -= 1;
+                if matched {
+                    self.record_failure(pos);
+                    self.pending_result = Some(None);
+                } else {
+                    self.pending_result = Some(Some(pos));
+                }
+            }
+            Combinator::Eventually(target) => {
+                self.in_negative_lookahead += 1;
+                let mut cursor = pos;
+                loop {
+                    self.speculative.clear();
+                    if let Some(end) = self.eval_node_sync(target, cursor, emit) {
+                        self.in_negative_lookahead -= 1;
+                        self.flush_speculative();
+                        self.pending_result = Some(Some(end));
+                        return;
+                    }
+                    self.speculative.clear();
+                    if cursor >= self.input.len() {
+                        self.in_negative_lookahead -= 1;
+                        self.record_failure(pos);
+                        self.pending_result = Some(None);
+                        return;
+                    }
+                    cursor += 1;
+                }
+            }
+            Combinator::RepeatUntil { node, until } => {
+                self.stack.push(Frame::RepeatUntil {
+                    node,
+                    until,
+                    cursor: pos,
+                    emit,
+                });
+            }
+            Combinator::Recognize(inner) => match self.eval_node_sync(inner, pos, false) {
+                Some(end) => {
+                    if emit {
+                        self.ready.push_back(Ok(Event::Token {
+                            span: Span::new(pos, end),
+                        }));
+                    }
+                    self.pending_result = Some(Some(end));
+                }
+                None => {
+                    self.pending_result = Some(None);
+                }
+            },
+            Combinator::Label { node, label } => {
+                self.stack.push(Frame::Label { pos, label });
+                self.enter_node(node, pos, emit);
+            }
+        }
+    }
+
+    fn step_machine(&mut self) {
+        if let Some(result) = self.pending_result.take() {
+            let Some(frame) = self.stack.pop() else {
+                self.finished = true;
+                if result.is_none() {
+                    let err = ParseError {
+                        location: self.furthest_error,
+                        expected: std::mem::take(&mut self.expected),
+                    };
+                    self.ready.push_back(Err(err));
+                }
+                return;
+            };
+
+            match frame {
+                Frame::Rule {
+                    rule_id,
+                    start,
+                    emit_rule,
+                } => match result {
+                    Some(end) => {
+                        if emit_rule {
+                            self.ready.push_back(Ok(Event::Exit {
+                                rule: self.rule_names[rule_id].clone(),
+                                span: Span::new(start, end),
+                            }));
+                        }
+                        self.pending_result = Some(Some(end));
+                    }
+                    None => {
+                        self.pending_result = Some(None);
+                    }
+                },
+                Frame::Sequence {
+                    children,
+                    next_idx,
+                    emit,
+                } => match result {
+                    Some(cursor) => {
+                        if next_idx < children.len() {
+                            let next_child = &children[next_idx];
+                            self.stack.push(Frame::Sequence {
+                                children,
+                                next_idx: next_idx + 1,
+                                emit,
+                            });
+                            self.enter_node(next_child, cursor, emit);
+                        } else {
+                            self.pending_result = Some(Some(cursor));
+                        }
+                    }
+                    None => {
+                        self.pending_result = Some(None);
+                    }
+                },
+                Frame::OneOrMoreFirst { inner, start, emit } => match result {
+                    Some(first) => {
+                        if first > start {
+                            self.stack.push(Frame::ZeroOrMore {
+                                inner,
+                                cursor: first,
+                                emit,
+                            });
+                        } else {
+                            self.pending_result = Some(Some(first));
+                        }
+                    }
+                    None => {
+                        self.pending_result = Some(None);
+                    }
+                },
+                Frame::RepeatMin {
+                    node,
+                    min,
+                    max,
+                    count,
+                    emit,
+                } => match result {
+                    Some(next) => {
+                        let next_count = count + 1;
+                        if next_count < min {
+                            self.stack.push(Frame::RepeatMin {
+                                node,
+                                min,
+                                max,
+                                count: next_count,
+                                emit,
+                            });
+                            self.enter_node(node, next, emit);
+                        } else {
+                            let remaining = max.map(|m| m.saturating_sub(min));
+                            if remaining == Some(0) {
+                                self.pending_result = Some(Some(next));
+                            } else {
+                                self.stack.push(Frame::RepeatOpt {
+                                    node,
+                                    remaining,
+                                    cursor: next,
+                                    emit,
+                                });
+                            }
+                        }
+                    }
+                    None => {
+                        self.pending_result = Some(None);
+                    }
+                },
+                Frame::Label { pos, label } => match result {
+                    Some(end) => {
+                        self.pending_result = Some(Some(end));
+                    }
+                    None => {
+                        self.record_labeled_failure(pos, label);
+                        self.pending_result = Some(None);
+                    }
+                },
+                Frame::ZeroOrMore { .. }
+                | Frame::RepeatOpt { .. }
+                | Frame::RepeatUntil { .. } => {
+                    unreachable!("loop frames are driven directly when pending_result is None")
+                }
+            }
+            return;
+        }
+
+        // Drive an active streaming loop frame for one committed iteration.
+        let Some(frame) = self.stack.pop() else {
+            self.finished = true;
+            return;
+        };
+
+        match frame {
+            Frame::ZeroOrMore {
+                inner,
+                cursor,
+                emit,
+            } => {
+                self.speculative.clear();
+                match self.eval_node_sync(inner, cursor, emit) {
+                    Some(next) if next > cursor => {
+                        self.flush_speculative();
+                        self.stack.push(Frame::ZeroOrMore {
+                            inner,
+                            cursor: next,
+                            emit,
+                        });
+                    }
+                    _ => {
+                        self.speculative.clear();
+                        self.pending_result = Some(Some(cursor));
+                    }
+                }
+            }
+            Frame::RepeatOpt {
+                node,
+                remaining,
+                cursor,
+                emit,
+            } => {
+                self.speculative.clear();
+                match self.eval_node_sync(node, cursor, emit) {
+                    Some(next) if next > cursor => {
+                        self.flush_speculative();
+                        let next_rem = remaining.map(|r| r - 1);
+                        if next_rem == Some(0) {
+                            self.pending_result = Some(Some(next));
+                        } else {
+                            self.stack.push(Frame::RepeatOpt {
+                                node,
+                                remaining: next_rem,
+                                cursor: next,
+                                emit,
+                            });
+                        }
+                    }
+                    _ => {
+                        self.speculative.clear();
+                        self.pending_result = Some(Some(cursor));
+                    }
+                }
+            }
+            Frame::RepeatUntil {
+                node,
+                until,
+                cursor,
+                emit,
+            } => {
+                self.in_negative_lookahead += 1;
+                let stop = self.eval_node_sync(until, cursor, false).is_some();
+                self.in_negative_lookahead -= 1;
+                if stop {
+                    self.pending_result = Some(Some(cursor));
+                } else {
+                    self.speculative.clear();
+                    match self.eval_node_sync(node, cursor, emit) {
+                        Some(next) if next > cursor => {
+                            self.flush_speculative();
+                            self.stack.push(Frame::RepeatUntil {
+                                node,
+                                until,
+                                cursor: next,
+                                emit,
+                            });
+                        }
+                        _ => {
+                            self.speculative.clear();
+                            self.pending_result = Some(Some(cursor));
+                        }
+                    }
+                }
+            }
+            other => {
+                self.stack.push(other);
+                self.finished = true;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Fast recursive evaluation for speculative subtrees
+    // -----------------------------------------------------------------------
+
+    fn eval_rule_sync(&mut self, rule_id: usize, pos: Location, emit: bool) -> Option<Location> {
+        let node = &self.rules[rule_id];
+        let emit_rule = emit && node.exported;
+        let saved_events = self.speculative.len();
 
         if emit_rule {
-            self.events.push(Event::Enter {
-                rule: name.clone(),
+            self.speculative.push(Event::Enter {
+                rule: self.rule_names[rule_id].clone(),
                 location: pos,
             });
         }
 
-        match self.eval_combinator(&node.kind, pos, emit_rule) {
+        match self.eval_combinator_sync(&node.kind, pos, emit_rule) {
             Some(end) => {
                 if emit_rule {
-                    self.events.push(Event::Exit {
-                        rule: name.clone(),
+                    self.speculative.push(Event::Exit {
+                        rule: self.rule_names[rule_id].clone(),
                         span: Span::new(pos, end),
                     });
                 }
                 Some(end)
             }
             None => {
-                self.events.truncate(saved_events);
+                self.speculative.truncate(saved_events);
                 None
             }
         }
     }
 
-    fn eval_node(&mut self, node: &Node<N>, pos: Location, emit: bool) -> Option<Location> {
-        self.eval_combinator(&node.kind, pos, emit && node.exported)
+    #[inline]
+    fn eval_node_sync(
+        &mut self,
+        node: &'a Node<usize>,
+        pos: Location,
+        emit: bool,
+    ) -> Option<Location> {
+        self.eval_combinator_sync(&node.kind, pos, emit && node.exported)
     }
 
-    fn eval_combinator(
+    fn eval_combinator_sync(
         &mut self,
-        combinator: &Combinator<N>,
+        combinator: &'a Combinator<usize>,
         pos: Location,
         emit: bool,
     ) -> Option<Location> {
@@ -229,7 +817,7 @@ impl<'a, N: Display + Hash + Eq + Clone> Runner<'a, N> {
             Combinator::Atom(atom) => match self.match_atom(atom, pos) {
                 Some(end) => {
                     if emit {
-                        self.events.push(Event::Token {
+                        self.speculative.push(Event::Token {
                             span: Span::new(pos, end),
                         });
                     }
@@ -240,15 +828,15 @@ impl<'a, N: Display + Hash + Eq + Clone> Runner<'a, N> {
                     None
                 }
             },
-            Combinator::RuleRef(target) => self.eval_rule(target, pos, emit),
+            Combinator::RuleRef(target_id) => self.eval_rule_sync(*target_id, pos, emit),
             Combinator::Sequence(children) => {
-                let saved_events = self.events.len();
+                let saved_events = self.speculative.len();
                 let mut cursor = pos;
                 for child in children {
-                    match self.eval_node(child, cursor, emit) {
+                    match self.eval_node_sync(child, cursor, emit) {
                         Some(next) => cursor = next,
                         None => {
-                            self.events.truncate(saved_events);
+                            self.speculative.truncate(saved_events);
                             return None;
                         }
                     }
@@ -257,20 +845,20 @@ impl<'a, N: Display + Hash + Eq + Clone> Runner<'a, N> {
             }
             Combinator::Choice(branches) => {
                 for branch in branches {
-                    let saved_events = self.events.len();
-                    if let Some(next) = self.eval_node(branch, pos, emit) {
+                    let saved_events = self.speculative.len();
+                    if let Some(next) = self.eval_node_sync(branch, pos, emit) {
                         return Some(next);
                     }
-                    self.events.truncate(saved_events);
+                    self.speculative.truncate(saved_events);
                 }
                 None
             }
             Combinator::Optional(inner) => {
-                let saved_events = self.events.len();
-                match self.eval_node(inner, pos, emit) {
+                let saved_events = self.speculative.len();
+                match self.eval_node_sync(inner, pos, emit) {
                     Some(next) => Some(next),
                     None => {
-                        self.events.truncate(saved_events);
+                        self.speculative.truncate(saved_events);
                         Some(pos)
                     }
                 }
@@ -278,11 +866,11 @@ impl<'a, N: Display + Hash + Eq + Clone> Runner<'a, N> {
             Combinator::ZeroOrMore(inner) => {
                 let mut cursor = pos;
                 loop {
-                    let saved_events = self.events.len();
-                    match self.eval_node(inner, cursor, emit) {
+                    let saved_events = self.speculative.len();
+                    match self.eval_node_sync(inner, cursor, emit) {
                         Some(next) if next > cursor => cursor = next,
                         _ => {
-                            self.events.truncate(saved_events);
+                            self.speculative.truncate(saved_events);
                             break;
                         }
                     }
@@ -290,21 +878,21 @@ impl<'a, N: Display + Hash + Eq + Clone> Runner<'a, N> {
                 Some(cursor)
             }
             Combinator::OneOrMore(inner) => {
-                let saved_first = self.events.len();
-                let mut cursor = match self.eval_node(inner, pos, emit) {
+                let saved_first = self.speculative.len();
+                let mut cursor = match self.eval_node_sync(inner, pos, emit) {
                     Some(next) => next,
                     None => {
-                        self.events.truncate(saved_first);
+                        self.speculative.truncate(saved_first);
                         return None;
                     }
                 };
                 if cursor > pos {
                     loop {
-                        let saved_events = self.events.len();
-                        match self.eval_node(inner, cursor, emit) {
+                        let saved_events = self.speculative.len();
+                        match self.eval_node_sync(inner, cursor, emit) {
                             Some(next) if next > cursor => cursor = next,
                             _ => {
-                                self.events.truncate(saved_events);
+                                self.speculative.truncate(saved_events);
                                 break;
                             }
                         }
@@ -313,32 +901,32 @@ impl<'a, N: Display + Hash + Eq + Clone> Runner<'a, N> {
                 Some(cursor)
             }
             Combinator::Repeat { node, min, max } => {
-                let saved_outer = self.events.len();
+                let saved_outer = self.speculative.len();
                 let mut cursor = pos;
                 let mut count = 0;
 
                 while count < *min {
-                    match self.eval_node(node, cursor, emit) {
+                    match self.eval_node_sync(node, cursor, emit) {
                         Some(next) => {
                             cursor = next;
                             count += 1;
                         }
                         None => {
-                            self.events.truncate(saved_outer);
+                            self.speculative.truncate(saved_outer);
                             return None;
                         }
                     }
                 }
 
                 while max.is_none_or(|m| count < m) {
-                    let saved_iter = self.events.len();
-                    match self.eval_node(node, cursor, emit) {
+                    let saved_iter = self.speculative.len();
+                    match self.eval_node_sync(node, cursor, emit) {
                         Some(next) if next > cursor => {
                             cursor = next;
                             count += 1;
                         }
                         _ => {
-                            self.events.truncate(saved_iter);
+                            self.speculative.truncate(saved_iter);
                             break;
                         }
                     }
@@ -347,18 +935,13 @@ impl<'a, N: Display + Hash + Eq + Clone> Runner<'a, N> {
                 Some(cursor)
             }
             Combinator::And(inner) => {
-                let saved_events = self.events.len();
-                let matched = self.eval_node(inner, pos, false).is_some();
-                self.events.truncate(saved_events);
+                let matched = self.eval_node_sync(inner, pos, false).is_some();
                 if matched { Some(pos) } else { None }
             }
             Combinator::Not(inner) => {
-                let saved_events = self.events.len();
-                let prev_neg = self.in_negative_lookahead;
-                self.in_negative_lookahead = true;
-                let matched = self.eval_node(inner, pos, false).is_some();
-                self.in_negative_lookahead = prev_neg;
-                self.events.truncate(saved_events);
+                self.in_negative_lookahead += 1;
+                let matched = self.eval_node_sync(inner, pos, false).is_some();
+                self.in_negative_lookahead -= 1;
                 if matched {
                     self.record_failure(pos);
                     None
@@ -367,18 +950,17 @@ impl<'a, N: Display + Hash + Eq + Clone> Runner<'a, N> {
                 }
             }
             Combinator::Eventually(target) => {
-                let saved_events = self.events.len();
-                let prev_neg = self.in_negative_lookahead;
-                self.in_negative_lookahead = true;
+                let saved_events = self.speculative.len();
+                self.in_negative_lookahead += 1;
                 let mut cursor = pos;
                 loop {
-                    if let Some(end) = self.eval_node(target, cursor, emit) {
-                        self.in_negative_lookahead = prev_neg;
+                    if let Some(end) = self.eval_node_sync(target, cursor, emit) {
+                        self.in_negative_lookahead -= 1;
                         return Some(end);
                     }
-                    self.events.truncate(saved_events);
+                    self.speculative.truncate(saved_events);
                     if cursor >= self.input.len() {
-                        self.in_negative_lookahead = prev_neg;
+                        self.in_negative_lookahead -= 1;
                         self.record_failure(pos);
                         return None;
                     }
@@ -388,21 +970,17 @@ impl<'a, N: Display + Hash + Eq + Clone> Runner<'a, N> {
             Combinator::RepeatUntil { node, until } => {
                 let mut cursor = pos;
                 loop {
-                    let saved_until = self.events.len();
-                    let prev_neg = self.in_negative_lookahead;
-                    self.in_negative_lookahead = true;
-                    let stop = self.eval_node(until, cursor, false).is_some();
-                    self.in_negative_lookahead = prev_neg;
-                    self.events.truncate(saved_until);
+                    self.in_negative_lookahead += 1;
+                    let stop = self.eval_node_sync(until, cursor, false).is_some();
+                    self.in_negative_lookahead -= 1;
                     if stop {
                         break;
                     }
-
-                    let saved_iter = self.events.len();
-                    match self.eval_node(node, cursor, emit) {
+                    let saved_iter = self.speculative.len();
+                    match self.eval_node_sync(node, cursor, emit) {
                         Some(next) if next > cursor => cursor = next,
                         _ => {
-                            self.events.truncate(saved_iter);
+                            self.speculative.truncate(saved_iter);
                             break;
                         }
                     }
@@ -410,15 +988,15 @@ impl<'a, N: Display + Hash + Eq + Clone> Runner<'a, N> {
                 Some(cursor)
             }
             Combinator::Recognize(inner) => {
-                let end = self.eval_node(inner, pos, false)?;
+                let end = self.eval_node_sync(inner, pos, false)?;
                 if emit {
-                    self.events.push(Event::Token {
+                    self.speculative.push(Event::Token {
                         span: Span::new(pos, end),
                     });
                 }
                 Some(end)
             }
-            Combinator::Label { node, label } => match self.eval_node(node, pos, emit) {
+            Combinator::Label { node, label } => match self.eval_node_sync(node, pos, emit) {
                 Some(end) => Some(end),
                 None => {
                     self.record_labeled_failure(pos, label);
@@ -428,6 +1006,7 @@ impl<'a, N: Display + Hash + Eq + Clone> Runner<'a, N> {
         }
     }
 
+    #[inline]
     fn match_atom(&self, atom: &Atom, pos: Location) -> Option<Location> {
         let rest = self.input.get(pos..)?;
         match atom {
@@ -496,10 +1075,50 @@ impl<'a, N: Display + Hash + Eq + Clone> Runner<'a, N> {
     }
 }
 
+impl<N: Display + Hash + Eq + Clone> Iterator for InterpreterOutput<'_, N> {
+    type Item = Result<Event<N>, ParseError>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(item) = self.ready.pop_front() {
+                return Some(item);
+            }
+            if self.finished {
+                return None;
+            }
+            self.step_machine();
+        }
+    }
+
+    fn fold<B, F>(mut self, mut init: B, mut f: F) -> B
+    where
+        Self: Sized,
+        F: FnMut(B, Self::Item) -> B,
+    {
+        loop {
+            while let Some(item) = self.ready.pop_front() {
+                init = f(init, item);
+            }
+            if self.finished {
+                return init;
+            }
+            self.step_machine();
+        }
+    }
+}
+
+impl<N: Display + Hash + Eq + Clone> ProgramOutput<N> for InterpreterOutput<'_, N> {
+    type Error = ParseError;
+}
+
+#[inline]
 fn decode_utf8_char(bytes: &[u8]) -> Option<(char, usize)> {
     let first = *bytes.first()?;
+    if first < 0x80 {
+        return Some((first as char, 1));
+    }
     let width = match first {
-        0x00..=0x7F => 1,
         0xC2..=0xDF => 2,
         0xE0..=0xEF => 3,
         0xF0..=0xF4 => 4,

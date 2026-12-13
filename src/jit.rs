@@ -1,8 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display};
 use std::hash::Hash;
 use std::mem::offset_of;
-use std::vec::IntoIter;
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
@@ -46,21 +45,562 @@ impl<N: Display + Hash> Display for JitError<N> {
 
 impl<N: Display + Hash + fmt::Debug> std::error::Error for JitError<N> {}
 
-/// Iterator of span and enter/exit [`Event`]s produced by [`JitProgram::run`].
-#[derive(Debug)]
-pub struct JitOutput<N: Display + Hash> {
-    events: IntoIter<Result<Event<N>, ParseError>>,
+/// Pull-based streaming iterator of span and enter/exit [`Event`]s produced by [`JitProgram::run`].
+///
+/// Committed top-level steps execute natively in Cranelift-compiled code and yield their
+/// events incrementally before subsequent steps are parsed.
+pub struct JitOutput<'a, N: Display + Hash> {
+    program: &'a JitProgram<N>,
+    input: &'a [u8],
+    stack: Vec<JitFrame<'a>>,
+    raw_events: Vec<RawEvent>,
+    raw_idx: usize,
+    furthest_error: usize,
+    expected_ids: Vec<usize>,
+    pending_result: Option<isize>,
+    pending_error: Option<ParseError>,
+    finished: bool,
 }
 
-impl<N: Display + Hash> Iterator for JitOutput<N> {
-    type Item = Result<Event<N>, ParseError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.events.next()
+impl<N: Display + Hash + fmt::Debug> fmt::Debug for JitOutput<'_, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JitOutput")
+            .field("buffered_events", &(self.raw_events.len() - self.raw_idx))
+            .field("finished", &self.finished)
+            .finish()
     }
 }
 
-impl<N: Display + Hash> ProgramOutput<N> for JitOutput<N> {
+enum JitFrame<'a> {
+    Rule {
+        rule_id: usize,
+        start: usize,
+        emit: bool,
+    },
+    Sequence {
+        steps: &'a [StreamStep],
+        next_idx: usize,
+    },
+    ZeroOrMore {
+        body_fn: usize,
+        cursor: usize,
+        emit: bool,
+    },
+    OneOrMoreFirst {
+        body_fn: usize,
+        start: usize,
+        emit: bool,
+    },
+    RepeatMin {
+        body_fn: usize,
+        min: usize,
+        max: Option<usize>,
+        count: usize,
+        cursor: usize,
+        emit: bool,
+    },
+    RepeatOpt {
+        body_fn: usize,
+        remaining: Option<usize>,
+        cursor: usize,
+        emit: bool,
+    },
+    RepeatUntil {
+        body_fn: usize,
+        until_fn: usize,
+        cursor: usize,
+        emit: bool,
+    },
+    Label {
+        pos: usize,
+        label_id: usize,
+    },
+}
+
+enum StreamStep {
+    Call {
+        fn_idx: usize,
+        emit: bool,
+    },
+    Rule {
+        rule_id: usize,
+        emit: bool,
+        inner: Box<StreamStep>,
+    },
+    Sequence(Vec<StreamStep>),
+    Choice {
+        prefix_calls: Vec<(usize, bool)>,
+        last: Box<StreamStep>,
+    },
+    ZeroOrMore {
+        body_fn: usize,
+        emit: bool,
+    },
+    OneOrMore {
+        first: Box<StreamStep>,
+        body_fn: usize,
+        emit: bool,
+    },
+    Repeat {
+        body_fn: usize,
+        min: usize,
+        max: Option<usize>,
+        emit: bool,
+    },
+    RepeatUntil {
+        body_fn: usize,
+        until_fn: usize,
+        emit: bool,
+    },
+    Label {
+        inner: Box<StreamStep>,
+        label_id: usize,
+    },
+}
+
+impl<'a, N: Display + Hash + Clone> JitOutput<'a, N> {
+    #[inline]
+    fn call_jit(&mut self, fn_idx: usize, pos: usize, emit: bool, neg_depth: usize) -> isize {
+        let mut ctx = JitContext {
+            input_ptr: self.input.as_ptr(),
+            input_len: self.input.len(),
+            events_data: self.raw_events.as_mut_ptr(),
+            events_len: self.raw_events.len(),
+            events_cap: self.raw_events.capacity(),
+            events_vec: &mut self.raw_events,
+            furthest_error: self.furthest_error,
+            expected_ptr: &mut self.expected_ids,
+            in_negative_lookahead: neg_depth,
+        };
+        // SAFETY: `self.program.fns[fn_idx]` was finalized by `self.program._module`
+        // and stays valid for `'a`. `ctx` points to valid stack/slice data for the call,
+        // and every slot `0..ctx.events_len` is initialized by JIT code or prior pushes.
+        let res = unsafe { (self.program.fns[fn_idx])(&mut ctx, pos, u8::from(emit)) };
+        unsafe {
+            self.raw_events.set_len(ctx.events_len);
+        }
+        self.furthest_error = ctx.furthest_error;
+        res
+    }
+
+    fn record_label(&mut self, pos: usize, label_id: usize) {
+        if pos > self.furthest_error {
+            self.furthest_error = pos;
+            self.expected_ids.clear();
+            self.expected_ids.push(label_id);
+        } else if pos == self.furthest_error && !self.expected_ids.contains(&label_id) {
+            self.expected_ids.push(label_id);
+        }
+    }
+
+    fn enter_step(&mut self, step: &'a StreamStep, pos: usize) {
+        match step {
+            StreamStep::Call { fn_idx, emit } => {
+                let res = self.call_jit(*fn_idx, pos, *emit, 0);
+                self.pending_result = Some(res);
+            }
+            StreamStep::Rule {
+                rule_id,
+                emit,
+                inner,
+            } => {
+                if *emit {
+                    self.raw_events.push(RawEvent::enter(*rule_id, pos));
+                }
+                self.stack.push(JitFrame::Rule {
+                    rule_id: *rule_id,
+                    start: pos,
+                    emit: *emit,
+                });
+                self.enter_step(inner, pos);
+            }
+            StreamStep::Sequence(steps) => {
+                if steps.is_empty() {
+                    self.pending_result = Some(pos as isize);
+                    return;
+                }
+                self.stack.push(JitFrame::Sequence { steps, next_idx: 1 });
+                self.enter_step(&steps[0], pos);
+            }
+            StreamStep::Choice { prefix_calls, last } => {
+                for &(fn_idx, emit) in prefix_calls {
+                    let saved = self.raw_events.len();
+                    let res = self.call_jit(fn_idx, pos, emit, 0);
+                    if res >= 0 {
+                        self.pending_result = Some(res);
+                        return;
+                    }
+                    self.raw_events.truncate(saved);
+                }
+                self.enter_step(last, pos);
+            }
+            StreamStep::ZeroOrMore { body_fn, emit } => {
+                let saved = self.raw_events.len();
+                let res = self.call_jit(*body_fn, pos, *emit, 0);
+                if res > pos as isize {
+                    self.stack.push(JitFrame::ZeroOrMore {
+                        body_fn: *body_fn,
+                        cursor: res as usize,
+                        emit: *emit,
+                    });
+                } else {
+                    self.raw_events.truncate(saved);
+                    self.pending_result = Some(pos as isize);
+                }
+            }
+            StreamStep::OneOrMore {
+                first,
+                body_fn,
+                emit,
+            } => {
+                self.stack.push(JitFrame::OneOrMoreFirst {
+                    body_fn: *body_fn,
+                    start: pos,
+                    emit: *emit,
+                });
+                self.enter_step(first, pos);
+            }
+            StreamStep::Repeat {
+                body_fn,
+                min,
+                max,
+                emit,
+            } => {
+                if *min == 0 {
+                    match *max {
+                        Some(0) => {
+                            self.pending_result = Some(pos as isize);
+                        }
+                        remaining => {
+                            let saved = self.raw_events.len();
+                            let res = self.call_jit(*body_fn, pos, *emit, 0);
+                            if res > pos as isize {
+                                let next_rem = remaining.map(|r| r - 1);
+                                if next_rem == Some(0) {
+                                    self.pending_result = Some(res);
+                                } else {
+                                    self.stack.push(JitFrame::RepeatOpt {
+                                        body_fn: *body_fn,
+                                        remaining: next_rem,
+                                        cursor: res as usize,
+                                        emit: *emit,
+                                    });
+                                }
+                            } else {
+                                self.raw_events.truncate(saved);
+                                self.pending_result = Some(pos as isize);
+                            }
+                        }
+                    }
+                } else {
+                    self.stack.push(JitFrame::RepeatMin {
+                        body_fn: *body_fn,
+                        min: *min,
+                        max: *max,
+                        count: 0,
+                        cursor: pos,
+                        emit: *emit,
+                    });
+                }
+            }
+            StreamStep::RepeatUntil {
+                body_fn,
+                until_fn,
+                emit,
+            } => {
+                self.stack.push(JitFrame::RepeatUntil {
+                    body_fn: *body_fn,
+                    until_fn: *until_fn,
+                    cursor: pos,
+                    emit: *emit,
+                });
+            }
+            StreamStep::Label { inner, label_id } => {
+                self.stack.push(JitFrame::Label {
+                    pos,
+                    label_id: *label_id,
+                });
+                self.enter_step(inner, pos);
+            }
+        }
+    }
+
+    fn step_machine(&mut self) {
+        if let Some(res) = self.pending_result.take() {
+            let Some(frame) = self.stack.pop() else {
+                self.finished = true;
+                if res < 0 {
+                    let expected = self
+                        .expected_ids
+                        .iter()
+                        .map(|&id| self.program.labels[id].clone())
+                        .collect();
+                    self.pending_error = Some(ParseError {
+                        location: self.furthest_error,
+                        expected,
+                    });
+                }
+                return;
+            };
+
+            match frame {
+                JitFrame::Rule {
+                    rule_id,
+                    start,
+                    emit,
+                } => {
+                    if res >= 0 {
+                        if emit {
+                            self.raw_events
+                                .push(RawEvent::exit(rule_id, start, res as usize));
+                        }
+                        self.pending_result = Some(res);
+                    } else {
+                        self.pending_result = Some(-1);
+                    }
+                }
+                JitFrame::Sequence { steps, next_idx } => {
+                    if res >= 0 {
+                        if next_idx < steps.len() {
+                            self.stack.push(JitFrame::Sequence {
+                                steps,
+                                next_idx: next_idx + 1,
+                            });
+                            self.enter_step(&steps[next_idx], res as usize);
+                        } else {
+                            self.pending_result = Some(res);
+                        }
+                    } else {
+                        self.pending_result = Some(-1);
+                    }
+                }
+                JitFrame::OneOrMoreFirst {
+                    body_fn,
+                    start,
+                    emit,
+                } => {
+                    if res >= 0 {
+                        let first_end = res as usize;
+                        if first_end > start {
+                            self.stack.push(JitFrame::ZeroOrMore {
+                                body_fn,
+                                cursor: first_end,
+                                emit,
+                            });
+                        } else {
+                            self.pending_result = Some(res);
+                        }
+                    } else {
+                        self.pending_result = Some(-1);
+                    }
+                }
+                JitFrame::Label { pos, label_id } => {
+                    if res >= 0 {
+                        self.pending_result = Some(res);
+                    } else {
+                        self.record_label(pos, label_id);
+                        self.pending_result = Some(-1);
+                    }
+                }
+                JitFrame::ZeroOrMore { .. }
+                | JitFrame::RepeatMin { .. }
+                | JitFrame::RepeatOpt { .. }
+                | JitFrame::RepeatUntil { .. } => {
+                    unreachable!("loop frames are driven directly when pending_result is None")
+                }
+            }
+            return;
+        }
+
+        // Drive an active loop frame for one iteration.
+        let Some(frame) = self.stack.pop() else {
+            self.finished = true;
+            return;
+        };
+
+        match frame {
+            JitFrame::ZeroOrMore {
+                body_fn,
+                cursor,
+                emit,
+            } => {
+                let saved = self.raw_events.len();
+                let res = self.call_jit(body_fn, cursor, emit, 0);
+                if res > cursor as isize {
+                    self.stack.push(JitFrame::ZeroOrMore {
+                        body_fn,
+                        cursor: res as usize,
+                        emit,
+                    });
+                } else {
+                    self.raw_events.truncate(saved);
+                    self.pending_result = Some(cursor as isize);
+                }
+            }
+            JitFrame::RepeatMin {
+                body_fn,
+                min,
+                max,
+                count,
+                cursor,
+                emit,
+            } => {
+                let res = self.call_jit(body_fn, cursor, emit, 0);
+                if res >= 0 {
+                    let next_count = count + 1;
+                    let next_cursor = res as usize;
+                    if next_count < min {
+                        self.stack.push(JitFrame::RepeatMin {
+                            body_fn,
+                            min,
+                            max,
+                            count: next_count,
+                            cursor: next_cursor,
+                            emit,
+                        });
+                    } else {
+                        let remaining = max.map(|m| m.saturating_sub(min));
+                        if remaining == Some(0) {
+                            self.pending_result = Some(res);
+                        } else {
+                            self.stack.push(JitFrame::RepeatOpt {
+                                body_fn,
+                                remaining,
+                                cursor: next_cursor,
+                                emit,
+                            });
+                        }
+                    }
+                } else {
+                    self.pending_result = Some(-1);
+                }
+            }
+            JitFrame::RepeatOpt {
+                body_fn,
+                remaining,
+                cursor,
+                emit,
+            } => {
+                let saved = self.raw_events.len();
+                let res = self.call_jit(body_fn, cursor, emit, 0);
+                if res > cursor as isize {
+                    let next_rem = remaining.map(|r| r - 1);
+                    if next_rem == Some(0) {
+                        self.pending_result = Some(res);
+                    } else {
+                        self.stack.push(JitFrame::RepeatOpt {
+                            body_fn,
+                            remaining: next_rem,
+                            cursor: res as usize,
+                            emit,
+                        });
+                    }
+                } else {
+                    self.raw_events.truncate(saved);
+                    self.pending_result = Some(cursor as isize);
+                }
+            }
+            JitFrame::RepeatUntil {
+                body_fn,
+                until_fn,
+                cursor,
+                emit,
+            } => {
+                let stop = self.call_jit(until_fn, cursor, false, 1);
+                if stop >= 0 {
+                    self.pending_result = Some(cursor as isize);
+                } else {
+                    let saved = self.raw_events.len();
+                    let res = self.call_jit(body_fn, cursor, emit, 0);
+                    if res > cursor as isize {
+                        self.stack.push(JitFrame::RepeatUntil {
+                            body_fn,
+                            until_fn,
+                            cursor: res as usize,
+                            emit,
+                        });
+                    } else {
+                        self.raw_events.truncate(saved);
+                        self.pending_result = Some(cursor as isize);
+                    }
+                }
+            }
+            other => {
+                self.stack.push(other);
+                self.finished = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn materialize_raw(&self, raw: RawEvent) -> Event<N> {
+        match raw.kind {
+            RAW_EVENT_ENTER => Event::Enter {
+                rule: self.program.rules[raw.rule_id].clone(),
+                location: raw.start,
+            },
+            RAW_EVENT_EXIT => Event::Exit {
+                rule: self.program.rules[raw.rule_id].clone(),
+                span: Span::new(raw.start, raw.end),
+            },
+            _ => Event::Token {
+                span: Span::new(raw.start, raw.end),
+            },
+        }
+    }
+}
+
+impl<N: Display + Hash + Clone> Iterator for JitOutput<'_, N> {
+    type Item = Result<Event<N>, ParseError>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.raw_idx < self.raw_events.len() {
+                let raw = self.raw_events[self.raw_idx];
+                self.raw_idx += 1;
+                if self.raw_idx == self.raw_events.len() {
+                    self.raw_events.clear();
+                    self.raw_idx = 0;
+                }
+                return Some(Ok(self.materialize_raw(raw)));
+            }
+            if let Some(err) = self.pending_error.take() {
+                return Some(Err(err));
+            }
+            if self.finished {
+                return None;
+            }
+            self.step_machine();
+        }
+    }
+
+    fn fold<B, F>(mut self, mut init: B, mut f: F) -> B
+    where
+        Self: Sized,
+        F: FnMut(B, Self::Item) -> B,
+    {
+        loop {
+            if self.raw_idx < self.raw_events.len() {
+                for i in self.raw_idx..self.raw_events.len() {
+                    let ev = self.materialize_raw(self.raw_events[i]);
+                    init = f(init, Ok(ev));
+                }
+                self.raw_events.clear();
+                self.raw_idx = 0;
+            }
+            if let Some(err) = self.pending_error.take() {
+                init = f(init, Err(err));
+            }
+            if self.finished {
+                return init;
+            }
+            self.step_machine();
+        }
+    }
+}
+
+impl<N: Display + Hash + Clone> ProgramOutput<N> for JitOutput<'_, N> {
     type Error = ParseError;
 }
 
@@ -72,7 +612,8 @@ pub struct JitProgram<N: Display + Hash> {
     _literals: Vec<Box<[u8]>>,
     rules: Vec<N>,
     labels: Vec<String>,
-    entry_fn: EntryFn,
+    fns: Vec<EntryFn>,
+    plan: StreamStep,
 }
 
 impl<N: Display + Hash + fmt::Debug> fmt::Debug for JitProgram<N> {
@@ -144,64 +685,25 @@ impl<N: Display + Hash + Eq + Clone> Compiler<N> for JitCompiler {
 
 impl<N: Display + Hash + Eq + Clone> Program<N> for JitProgram<N> {
     type Output<'a>
-        = JitOutput<N>
+        = JitOutput<'a, N>
     where
         Self: 'a;
 
     fn run<'a>(&'a self, input: &'a [u8]) -> Self::Output<'a> {
-        let mut raw_events: Vec<RawEvent> = Vec::new();
-        let mut expected_ids: Vec<usize> = Vec::new();
-        let mut ctx = JitContext {
-            input_ptr: input.as_ptr(),
-            input_len: input.len(),
-            events_ptr: &mut raw_events,
+        let mut output = JitOutput {
+            program: self,
+            input,
+            stack: Vec::new(),
+            raw_events: Vec::new(),
+            raw_idx: 0,
             furthest_error: 0,
-            expected_ptr: &mut expected_ids,
-            in_negative_lookahead: 0,
+            expected_ids: Vec::new(),
+            pending_result: None,
+            pending_error: None,
+            finished: false,
         };
-
-        // SAFETY: `entry_fn` was finalized by `self._module` and stays valid for
-        // the lifetime of `self`. `ctx` points to valid stack/slice data for the
-        // duration of the call.
-        let res = unsafe { (self.entry_fn)(&mut ctx, 0, 1) };
-
-        let items = if res >= 0 {
-            raw_events
-                .into_iter()
-                .map(|raw| {
-                    Ok(match raw {
-                        RawEvent::Enter { rule_id, location } => Event::Enter {
-                            rule: self.rules[rule_id].clone(),
-                            location,
-                        },
-                        RawEvent::Exit {
-                            rule_id,
-                            start,
-                            end,
-                        } => Event::Exit {
-                            rule: self.rules[rule_id].clone(),
-                            span: Span::new(start, end),
-                        },
-                        RawEvent::Token { start, end } => Event::Token {
-                            span: Span::new(start, end),
-                        },
-                    })
-                })
-                .collect()
-        } else {
-            let expected = expected_ids
-                .into_iter()
-                .map(|id| self.labels[id].clone())
-                .collect();
-            vec![Err(ParseError {
-                location: ctx.furthest_error,
-                expected,
-            })]
-        };
-
-        JitOutput {
-            events: items.into_iter(),
-        }
+        output.enter_step(&self.plan, 0);
+        output
     }
 }
 
@@ -209,67 +711,63 @@ impl<N: Display + Hash + Eq + Clone> Program<N> for JitProgram<N> {
 // Runtime ABI shared between Rust and JIT-compiled code
 // ---------------------------------------------------------------------------
 
+const RAW_EVENT_ENTER: usize = 0;
+const RAW_EVENT_EXIT: usize = 1;
+const RAW_EVENT_TOKEN: usize = 2;
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
-enum RawEvent {
-    Enter {
-        rule_id: usize,
-        location: Location,
-    },
-    Exit {
-        rule_id: usize,
-        start: Location,
-        end: Location,
-    },
-    Token {
-        start: Location,
-        end: Location,
-    },
+struct RawEvent {
+    kind: usize,
+    rule_id: usize,
+    start: Location,
+    end: Location,
+}
+
+impl RawEvent {
+    #[inline]
+    const fn enter(rule_id: usize, location: Location) -> Self {
+        Self {
+            kind: RAW_EVENT_ENTER,
+            rule_id,
+            start: location,
+            end: 0,
+        }
+    }
+
+    #[inline]
+    const fn exit(rule_id: usize, start: Location, end: Location) -> Self {
+        Self {
+            kind: RAW_EVENT_EXIT,
+            rule_id,
+            start,
+            end,
+        }
+    }
 }
 
 #[repr(C)]
 struct JitContext {
     input_ptr: *const u8,
     input_len: usize,
-    events_ptr: *mut Vec<RawEvent>,
+    events_data: *mut RawEvent,
+    events_len: usize,
+    events_cap: usize,
+    events_vec: *mut Vec<RawEvent>,
     furthest_error: usize,
     expected_ptr: *mut Vec<usize>,
     in_negative_lookahead: usize,
 }
 
-unsafe extern "C" fn bunce_events_len(ctx: *mut JitContext) -> usize {
-    unsafe { (*(*ctx).events_ptr).len() }
-}
-
-unsafe extern "C" fn bunce_events_truncate(ctx: *mut JitContext, len: usize) {
+unsafe extern "C" fn bunce_events_grow(ctx: *mut JitContext) {
     unsafe {
-        (*(*ctx).events_ptr).truncate(len);
-    }
-}
-
-unsafe extern "C" fn bunce_emit_enter(ctx: *mut JitContext, rule_id: usize, location: usize) {
-    unsafe {
-        (*(*ctx).events_ptr).push(RawEvent::Enter { rule_id, location });
-    }
-}
-
-unsafe extern "C" fn bunce_emit_exit(
-    ctx: *mut JitContext,
-    rule_id: usize,
-    start: usize,
-    end: usize,
-) {
-    unsafe {
-        (*(*ctx).events_ptr).push(RawEvent::Exit {
-            rule_id,
-            start,
-            end,
-        });
-    }
-}
-
-unsafe extern "C" fn bunce_emit_token(ctx: *mut JitContext, start: usize, end: usize) {
-    unsafe {
-        (*(*ctx).events_ptr).push(RawEvent::Token { start, end });
+        let c = &mut *ctx;
+        let vec = &mut *c.events_vec;
+        vec.set_len(c.events_len);
+        let extra = vec.len().max(64);
+        vec.reserve(extra);
+        c.events_data = vec.as_mut_ptr();
+        c.events_cap = vec.capacity();
     }
 }
 
@@ -297,13 +795,6 @@ unsafe extern "C" fn bunce_record_label(ctx: *mut JitContext, pos: usize, label_
         } else if pos == c.furthest_error && !expected.contains(&label_id) {
             expected.push(label_id);
         }
-    }
-}
-
-unsafe extern "C" fn bunce_set_neg(ctx: *mut JitContext, delta: isize) {
-    unsafe {
-        let c = &mut *ctx;
-        c.in_negative_lookahead = c.in_negative_lookahead.wrapping_add_signed(delta);
     }
 }
 
@@ -371,14 +862,9 @@ unsafe extern "C" fn bunce_match_bytes(
 
 #[derive(Clone, Copy)]
 struct RuntimeFuncs {
-    events_len: FuncId,
-    events_truncate: FuncId,
-    emit_enter: FuncId,
-    emit_exit: FuncId,
-    emit_token: FuncId,
+    events_grow: FuncId,
     record_failure: FuncId,
     record_label: FuncId,
-    set_neg: FuncId,
     decode_utf8: FuncId,
     match_bytes: FuncId,
 }
@@ -406,14 +892,9 @@ fn compile_parser<N: Display + Hash + Eq + Clone>(
         .map_err(|e| JitError::Cranelift(e.to_string()))?;
 
     let mut jit_builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-    jit_builder.symbol("bunce_events_len", bunce_events_len as *const u8);
-    jit_builder.symbol("bunce_events_truncate", bunce_events_truncate as *const u8);
-    jit_builder.symbol("bunce_emit_enter", bunce_emit_enter as *const u8);
-    jit_builder.symbol("bunce_emit_exit", bunce_emit_exit as *const u8);
-    jit_builder.symbol("bunce_emit_token", bunce_emit_token as *const u8);
+    jit_builder.symbol("bunce_events_grow", bunce_events_grow as *const u8);
     jit_builder.symbol("bunce_record_failure", bunce_record_failure as *const u8);
     jit_builder.symbol("bunce_record_label", bunce_record_label as *const u8);
-    jit_builder.symbol("bunce_set_neg", bunce_set_neg as *const u8);
     jit_builder.symbol("bunce_decode_utf8", bunce_decode_utf8 as *const u8);
     jit_builder.symbol("bunce_match_bytes", bunce_match_bytes as *const u8);
 
@@ -497,22 +978,271 @@ fn compile_parser<N: Display + Hash + Eq + Clone>(
         module.clear_context(&mut ctx);
     }
 
+    let mut all_funcs: Vec<FuncId> = rule_funcs.clone();
+    let plan = {
+        let mut plan_builder = PlanBuilder {
+            parser,
+            module: &mut module,
+            target_config,
+            ptr_ty,
+            rule_sig: &rule_sig,
+            runtime,
+            rule_ids: &rule_ids,
+            rule_funcs: &rule_funcs,
+            all_funcs: &mut all_funcs,
+            literals: &mut literals,
+            labels: &mut labels,
+            label_ids: &mut label_ids,
+            builder_ctx: &mut builder_ctx,
+            ctx: &mut ctx,
+            visiting: HashSet::new(),
+        };
+        plan_builder.build_entry(entry)?
+    };
+
     module
         .finalize_definitions()
         .map_err(|e| JitError::Cranelift(e.to_string()))?;
 
-    let entry_idx = rule_ids[entry];
-    let entry_ptr = module.get_finalized_function(rule_funcs[entry_idx]);
-    // SAFETY: `entry_ptr` was compiled with `rule_sig` (`EntryFn`).
-    let entry_fn: EntryFn = unsafe { std::mem::transmute(entry_ptr) };
+    let fns: Vec<EntryFn> = all_funcs
+        .iter()
+        .map(|&fid| {
+            let ptr = module.get_finalized_function(fid);
+            // SAFETY: every function in `all_funcs` was compiled with `rule_sig` (`EntryFn`).
+            unsafe { std::mem::transmute::<*const u8, EntryFn>(ptr) }
+        })
+        .collect();
 
     Ok(JitProgram {
         _module: module,
         _literals: literals,
         rules,
         labels,
-        entry_fn,
+        fns,
+        plan,
     })
+}
+
+struct PlanBuilder<'a, N: Display + Hash> {
+    parser: &'a ParserSet<N>,
+    module: &'a mut JITModule,
+    target_config: cranelift_codegen::isa::TargetFrontendConfig,
+    ptr_ty: types::Type,
+    rule_sig: &'a cranelift_codegen::ir::Signature,
+    runtime: RuntimeFuncs,
+    rule_ids: &'a HashMap<N, usize>,
+    rule_funcs: &'a [FuncId],
+    all_funcs: &'a mut Vec<FuncId>,
+    literals: &'a mut Vec<Box<[u8]>>,
+    labels: &'a mut Vec<String>,
+    label_ids: &'a mut HashMap<String, usize>,
+    builder_ctx: &'a mut FunctionBuilderContext,
+    ctx: &'a mut cranelift_codegen::Context,
+    visiting: HashSet<usize>,
+}
+
+impl<'a, N: Display + Hash + Eq> PlanBuilder<'a, N> {
+    fn intern_label(&mut self, label: &str) -> usize {
+        if let Some(&id) = self.label_ids.get(label) {
+            return id;
+        }
+        let id = self.labels.len();
+        self.labels.push(label.to_owned());
+        self.label_ids.insert(label.to_owned(), id);
+        id
+    }
+
+    fn get_or_compile_node(&mut self, node: &Node<N>) -> Result<usize, JitError<N>> {
+        if let Combinator::RuleRef(target) = &node.kind {
+            return Ok(self.rule_ids[target]);
+        }
+        let chunk_idx = self.all_funcs.len();
+        let fn_name = format!("bunce_chunk_{chunk_idx}");
+        let func_id = self
+            .module
+            .declare_function(&fn_name, Linkage::Local, self.rule_sig)
+            .map_err(|e| JitError::Cranelift(e.to_string()))?;
+
+        self.ctx.func = Function::with_name_signature(
+            cranelift_codegen::ir::UserFuncName::user(0, chunk_idx as u32),
+            self.rule_sig.clone(),
+        );
+        {
+            let mut builder = FunctionBuilder::new(&mut self.ctx.func, self.builder_ctx);
+            let entry_block = builder.create_block();
+            builder.append_block_params_for_function_params(entry_block);
+            builder.switch_to_block(entry_block);
+            builder.seal_block(entry_block);
+
+            let ctx_val = builder.block_params(entry_block)[0];
+            let pos_val = builder.block_params(entry_block)[1];
+            let emit_param = builder.block_params(entry_block)[2];
+
+            let mut compiler = RuleCompiler {
+                module: self.module,
+                builder: &mut builder,
+                ptr_ty: self.ptr_ty,
+                ctx_val,
+                runtime: self.runtime,
+                rule_ids: self.rule_ids,
+                rule_funcs: self.rule_funcs,
+                literals: self.literals,
+                labels: self.labels,
+                label_ids: self.label_ids,
+                func_refs: HashMap::new(),
+            };
+            let result = compiler.compile_node(node, pos_val, EmitMode::Dynamic(emit_param));
+            compiler.builder.ins().return_(&[result]);
+            drop(compiler);
+            builder.finalize(self.target_config);
+        }
+
+        self.module
+            .define_function(func_id, self.ctx)
+            .map_err(|e| JitError::Cranelift(e.to_string()))?;
+        self.module.clear_context(self.ctx);
+        self.all_funcs.push(func_id);
+        Ok(chunk_idx)
+    }
+
+    fn build_entry(&mut self, entry: &N) -> Result<StreamStep, JitError<N>> {
+        let entry_id = self.rule_ids[entry];
+        let node = self
+            .parser
+            .get_rule(entry)
+            .ok_or_else(|| JitError::Cranelift(format!("missing rule '{entry}'")))?;
+        if !node.exported {
+            return Ok(StreamStep::Call {
+                fn_idx: entry_id,
+                emit: false,
+            });
+        }
+        self.visiting.insert(entry_id);
+        let inner = self.build_combinator(&node.kind, node)?;
+        self.visiting.remove(&entry_id);
+        Ok(StreamStep::Rule {
+            rule_id: entry_id,
+            emit: true,
+            inner: Box::new(inner),
+        })
+    }
+
+    fn build_node(&mut self, node: &Node<N>) -> Result<StreamStep, JitError<N>> {
+        if !node.exported {
+            let fn_idx = self.get_or_compile_node(node)?;
+            return Ok(StreamStep::Call {
+                fn_idx,
+                emit: false,
+            });
+        }
+        self.build_combinator(&node.kind, node)
+    }
+
+    fn build_combinator(
+        &mut self,
+        combinator: &Combinator<N>,
+        node: &Node<N>,
+    ) -> Result<StreamStep, JitError<N>> {
+        match combinator {
+            Combinator::RuleRef(target) => {
+                let target_id = self.rule_ids[target];
+                if self.visiting.contains(&target_id) {
+                    return Ok(StreamStep::Call {
+                        fn_idx: target_id,
+                        emit: true,
+                    });
+                }
+                let target_node = self
+                    .parser
+                    .get_rule(target)
+                    .ok_or_else(|| JitError::Cranelift(format!("missing rule '{target}'")))?;
+                if !target_node.exported {
+                    return Ok(StreamStep::Call {
+                        fn_idx: target_id,
+                        emit: false,
+                    });
+                }
+                self.visiting.insert(target_id);
+                let inner = self.build_combinator(&target_node.kind, target_node)?;
+                self.visiting.remove(&target_id);
+                Ok(StreamStep::Rule {
+                    rule_id: target_id,
+                    emit: true,
+                    inner: Box::new(inner),
+                })
+            }
+            Combinator::Sequence(children) => {
+                let mut steps = Vec::with_capacity(children.len());
+                for child in children {
+                    steps.push(self.build_node(child)?);
+                }
+                Ok(StreamStep::Sequence(steps))
+            }
+            Combinator::Choice(branches) if branches.len() > 1 => {
+                let mut prefix_calls = Vec::with_capacity(branches.len() - 1);
+                for branch in &branches[..branches.len() - 1] {
+                    let fn_idx = self.get_or_compile_node(branch)?;
+                    prefix_calls.push((fn_idx, branch.exported));
+                }
+                let last = self.build_node(&branches[branches.len() - 1])?;
+                Ok(StreamStep::Choice {
+                    prefix_calls,
+                    last: Box::new(last),
+                })
+            }
+            Combinator::Choice(branches) if branches.len() == 1 => self.build_node(&branches[0]),
+            Combinator::ZeroOrMore(inner) => {
+                let body_fn = self.get_or_compile_node(inner)?;
+                Ok(StreamStep::ZeroOrMore {
+                    body_fn,
+                    emit: inner.exported,
+                })
+            }
+            Combinator::OneOrMore(inner) => {
+                let first = self.build_node(inner)?;
+                let body_fn = self.get_or_compile_node(inner)?;
+                Ok(StreamStep::OneOrMore {
+                    first: Box::new(first),
+                    body_fn,
+                    emit: inner.exported,
+                })
+            }
+            Combinator::Repeat {
+                node: inner,
+                min,
+                max,
+            } => {
+                let body_fn = self.get_or_compile_node(inner)?;
+                Ok(StreamStep::Repeat {
+                    body_fn,
+                    min: *min,
+                    max: *max,
+                    emit: inner.exported,
+                })
+            }
+            Combinator::RepeatUntil { node: inner, until } => {
+                let body_fn = self.get_or_compile_node(inner)?;
+                let until_fn = self.get_or_compile_node(until)?;
+                Ok(StreamStep::RepeatUntil {
+                    body_fn,
+                    until_fn,
+                    emit: inner.exported,
+                })
+            }
+            Combinator::Label { node: inner, label } => {
+                let label_id = self.intern_label(label);
+                let inner_step = self.build_node(inner)?;
+                Ok(StreamStep::Label {
+                    inner: Box::new(inner_step),
+                    label_id,
+                })
+            }
+            _ => {
+                let fn_idx = self.get_or_compile_node(node)?;
+                Ok(StreamStep::Call { fn_idx, emit: true })
+            }
+        }
+    }
 }
 
 fn declare_runtime<N: Display + Hash>(
@@ -533,14 +1263,9 @@ fn declare_runtime<N: Display + Hash>(
     };
 
     Ok(RuntimeFuncs {
-        events_len: decl("bunce_events_len", &[ptr_ty], Some(ptr_ty))?,
-        events_truncate: decl("bunce_events_truncate", &[ptr_ty, ptr_ty], None)?,
-        emit_enter: decl("bunce_emit_enter", &[ptr_ty, ptr_ty, ptr_ty], None)?,
-        emit_exit: decl("bunce_emit_exit", &[ptr_ty, ptr_ty, ptr_ty, ptr_ty], None)?,
-        emit_token: decl("bunce_emit_token", &[ptr_ty, ptr_ty, ptr_ty], None)?,
+        events_grow: decl("bunce_events_grow", &[ptr_ty], None)?,
         record_failure: decl("bunce_record_failure", &[ptr_ty, ptr_ty], None)?,
         record_label: decl("bunce_record_label", &[ptr_ty, ptr_ty, ptr_ty], None)?,
-        set_neg: decl("bunce_set_neg", &[ptr_ty, ptr_ty], None)?,
         decode_utf8: decl("bunce_decode_utf8", &[ptr_ty, ptr_ty, ptr_ty], Some(ptr_ty))?,
         match_bytes: decl(
             "bunce_match_bytes",
@@ -581,19 +1306,58 @@ impl<'a, 'b, N: Display + Hash + Eq> RuleCompiler<'a, 'b, N> {
     }
 
     fn call_events_len(&mut self) -> Value {
-        let fref = self.func_ref(self.runtime.events_len);
-        let call = self.builder.ins().call(fref, &[self.ctx_val]);
-        self.builder.inst_results(call)[0]
+        self.builder.ins().load(
+            self.ptr_ty,
+            MachMemFlags::trusted(),
+            self.ctx_val,
+            offset_of!(JitContext, events_len) as i32,
+        )
     }
 
     fn call_events_truncate(&mut self, len: Value) {
-        let fref = self.func_ref(self.runtime.events_truncate);
-        self.builder.ins().call(fref, &[self.ctx_val, len]);
+        self.builder.ins().store(
+            MachMemFlags::trusted(),
+            len,
+            self.ctx_val,
+            offset_of!(JitContext, events_len) as i32,
+        );
     }
 
     fn call_record_failure(&mut self, pos: Value) {
+        let neg = self.builder.ins().load(
+            self.ptr_ty,
+            MachMemFlags::trusted(),
+            self.ctx_val,
+            offset_of!(JitContext, in_negative_lookahead) as i32,
+        );
+        let zero = self.builder.ins().iconst(self.ptr_ty, 0);
+        let not_neg = self.builder.ins().icmp(IntCC::Equal, neg, zero);
+        let furthest = self.builder.ins().load(
+            self.ptr_ty,
+            MachMemFlags::trusted(),
+            self.ctx_val,
+            offset_of!(JitContext, furthest_error) as i32,
+        );
+        let further = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, pos, furthest);
+        let should_record = self.builder.ins().band(not_neg, further);
+
+        let record_block = self.builder.create_block();
+        let cont = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(should_record, record_block, &[], cont, &[]);
+
+        self.builder.switch_to_block(record_block);
+        self.builder.seal_block(record_block);
         let fref = self.func_ref(self.runtime.record_failure);
         self.builder.ins().call(fref, &[self.ctx_val, pos]);
+        self.builder.ins().jump(cont, &[]);
+
+        self.builder.switch_to_block(cont);
+        self.builder.seal_block(cont);
     }
 
     fn intern_label(&mut self, label: &str) -> usize {
@@ -613,69 +1377,138 @@ impl<'a, 'b, N: Display + Hash + Eq> RuleCompiler<'a, 'b, N> {
     }
 
     fn call_set_neg(&mut self, delta: i64) {
-        let fref = self.func_ref(self.runtime.set_neg);
-        let d = self.builder.ins().iconst(self.ptr_ty, delta);
-        self.builder.ins().call(fref, &[self.ctx_val, d]);
+        let cur = self.builder.ins().load(
+            self.ptr_ty,
+            MachMemFlags::trusted(),
+            self.ctx_val,
+            offset_of!(JitContext, in_negative_lookahead) as i32,
+        );
+        let next = self.builder.ins().iadd_imm_s(cur, delta);
+        self.builder.ins().store(
+            MachMemFlags::trusted(),
+            next,
+            self.ctx_val,
+            offset_of!(JitContext, in_negative_lookahead) as i32,
+        );
+    }
+
+    fn emit_raw_event_if(
+        &mut self,
+        emit: EmitMode,
+        kind: usize,
+        rule_id: Value,
+        start: Value,
+        end: Value,
+    ) {
+        let EmitMode::Dynamic(emit_val) = emit else {
+            return;
+        };
+        let do_emit = self.builder.create_block();
+        let grow_block = self.builder.create_block();
+        let write_block = self.builder.create_block();
+        let cont = self.builder.create_block();
+        self.builder.ins().brif(emit_val, do_emit, &[], cont, &[]);
+
+        self.builder.switch_to_block(do_emit);
+        self.builder.seal_block(do_emit);
+        let len = self.builder.ins().load(
+            self.ptr_ty,
+            MachMemFlags::trusted(),
+            self.ctx_val,
+            offset_of!(JitContext, events_len) as i32,
+        );
+        let cap = self.builder.ins().load(
+            self.ptr_ty,
+            MachMemFlags::trusted(),
+            self.ctx_val,
+            offset_of!(JitContext, events_cap) as i32,
+        );
+        let need_grow = self.builder.ins().icmp(IntCC::Equal, len, cap);
+        self.builder
+            .ins()
+            .brif(need_grow, grow_block, &[], write_block, &[]);
+
+        self.builder.switch_to_block(grow_block);
+        self.builder.seal_block(grow_block);
+        let grow_fref = self.func_ref(self.runtime.events_grow);
+        self.builder.ins().call(grow_fref, &[self.ctx_val]);
+        self.builder.ins().jump(write_block, &[]);
+
+        self.builder.switch_to_block(write_block);
+        self.builder.seal_block(write_block);
+        let data = self.builder.ins().load(
+            self.ptr_ty,
+            MachMemFlags::trusted(),
+            self.ctx_val,
+            offset_of!(JitContext, events_data) as i32,
+        );
+        let stride = self
+            .builder
+            .ins()
+            .iconst(self.ptr_ty, std::mem::size_of::<RawEvent>() as i64);
+        let byte_off = self.builder.ins().imul(len, stride);
+        let slot = self.builder.ins().iadd(data, byte_off);
+        let kind_val = self.builder.ins().iconst(self.ptr_ty, kind as i64);
+        self.builder.ins().store(
+            MachMemFlags::trusted(),
+            kind_val,
+            slot,
+            offset_of!(RawEvent, kind) as i32,
+        );
+        self.builder.ins().store(
+            MachMemFlags::trusted(),
+            rule_id,
+            slot,
+            offset_of!(RawEvent, rule_id) as i32,
+        );
+        self.builder.ins().store(
+            MachMemFlags::trusted(),
+            start,
+            slot,
+            offset_of!(RawEvent, start) as i32,
+        );
+        self.builder.ins().store(
+            MachMemFlags::trusted(),
+            end,
+            slot,
+            offset_of!(RawEvent, end) as i32,
+        );
+        let next_len = self.builder.ins().iadd_imm_s(len, 1);
+        self.builder.ins().store(
+            MachMemFlags::trusted(),
+            next_len,
+            self.ctx_val,
+            offset_of!(JitContext, events_len) as i32,
+        );
+        self.builder.ins().jump(cont, &[]);
+
+        self.builder.switch_to_block(cont);
+        self.builder.seal_block(cont);
     }
 
     fn emit_enter_if(&mut self, emit: EmitMode, rule_id: usize, pos: Value) {
-        let EmitMode::Dynamic(emit_val) = emit else {
+        if matches!(emit, EmitMode::Silent) {
             return;
-        };
-        let do_emit = self.builder.create_block();
-        let cont = self.builder.create_block();
-        self.builder.ins().brif(emit_val, do_emit, &[], cont, &[]);
-
-        self.builder.switch_to_block(do_emit);
-        self.builder.seal_block(do_emit);
-        let fref = self.func_ref(self.runtime.emit_enter);
+        }
         let rid = self.builder.ins().iconst(self.ptr_ty, rule_id as i64);
-        self.builder.ins().call(fref, &[self.ctx_val, rid, pos]);
-        self.builder.ins().jump(cont, &[]);
-
-        self.builder.switch_to_block(cont);
-        self.builder.seal_block(cont);
+        let zero = self.builder.ins().iconst(self.ptr_ty, 0);
+        self.emit_raw_event_if(emit, RAW_EVENT_ENTER, rid, pos, zero);
     }
 
     fn emit_exit_if(&mut self, emit: EmitMode, rule_id: usize, start: Value, end: Value) {
-        let EmitMode::Dynamic(emit_val) = emit else {
+        if matches!(emit, EmitMode::Silent) {
             return;
-        };
-        let do_emit = self.builder.create_block();
-        let cont = self.builder.create_block();
-        self.builder.ins().brif(emit_val, do_emit, &[], cont, &[]);
-
-        self.builder.switch_to_block(do_emit);
-        self.builder.seal_block(do_emit);
-        let fref = self.func_ref(self.runtime.emit_exit);
+        }
         let rid = self.builder.ins().iconst(self.ptr_ty, rule_id as i64);
-        self.builder
-            .ins()
-            .call(fref, &[self.ctx_val, rid, start, end]);
-        self.builder.ins().jump(cont, &[]);
-
-        self.builder.switch_to_block(cont);
-        self.builder.seal_block(cont);
+        self.emit_raw_event_if(emit, RAW_EVENT_EXIT, rid, start, end);
     }
 
     fn emit_token_if(&mut self, emit: EmitMode, start: Value, end: Value) {
-        let EmitMode::Dynamic(emit_val) = emit else {
+        if matches!(emit, EmitMode::Silent) {
             return;
-        };
-        let do_emit = self.builder.create_block();
-        let cont = self.builder.create_block();
-        self.builder.ins().brif(emit_val, do_emit, &[], cont, &[]);
-
-        self.builder.switch_to_block(do_emit);
-        self.builder.seal_block(do_emit);
-        let fref = self.func_ref(self.runtime.emit_token);
-        self.builder
-            .ins()
-            .call(fref, &[self.ctx_val, start, end]);
-        self.builder.ins().jump(cont, &[]);
-
-        self.builder.switch_to_block(cont);
-        self.builder.seal_block(cont);
+        }
+        let zero = self.builder.ins().iconst(self.ptr_ty, 0);
+        self.emit_raw_event_if(emit, RAW_EVENT_TOKEN, zero, start, end);
     }
 
     fn compile_rule_body(
@@ -1484,6 +2317,42 @@ impl<'a, 'b, N: Display + Hash + Eq> RuleCompiler<'a, 'b, N> {
                     })
                 }
                 UnicodePattern::Any => {
+                    let len = self.load_input_len();
+                    let in_bounds = self.builder.ins().icmp(IntCC::UnsignedLessThan, pos, len);
+                    let check_block = self.builder.create_block();
+                    let slow_block = self.builder.create_block();
+                    let merge = self.builder.create_block();
+                    self.builder.append_block_param(merge, self.ptr_ty);
+
+                    let neg1 = self.builder.ins().iconst(self.ptr_ty, -1);
+                    self.builder
+                        .ins()
+                        .brif(in_bounds, check_block, &[], merge, &[neg1.into()]);
+
+                    self.builder.switch_to_block(check_block);
+                    self.builder.seal_block(check_block);
+                    let base = self.load_input_ptr();
+                    let addr = self.builder.ins().iadd(base, pos);
+                    let byte = self
+                        .builder
+                        .ins()
+                        .load(types::I8, MachMemFlags::trusted(), addr, 0);
+                    let ascii_limit = self.builder.ins().iconst(types::I8, 0x80);
+                    let is_ascii =
+                        self.builder
+                            .ins()
+                            .icmp(IntCC::UnsignedLessThan, byte, ascii_limit);
+                    let next_ascii = self.builder.ins().iadd_imm_s(pos, 1);
+                    self.builder.ins().brif(
+                        is_ascii,
+                        merge,
+                        &[next_ascii.into()],
+                        slow_block,
+                        &[],
+                    );
+
+                    self.builder.switch_to_block(slow_block);
+                    self.builder.seal_block(slow_block);
                     let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
                         StackSlotKind::ExplicitSlot,
                         4,
@@ -1495,7 +2364,12 @@ impl<'a, 'b, N: Display + Hash + Eq> RuleCompiler<'a, 'b, N> {
                         .builder
                         .ins()
                         .call(fref, &[self.ctx_val, pos, out_ptr]);
-                    self.builder.inst_results(call)[0]
+                    let slow_res = self.builder.inst_results(call)[0];
+                    self.builder.ins().jump(merge, &[slow_res.into()]);
+
+                    self.builder.switch_to_block(merge);
+                    self.builder.seal_block(merge);
+                    self.builder.block_params(merge)[0]
                 }
                 UnicodePattern::Char(c) => {
                     let expected = *c as u32;
@@ -1855,6 +2729,49 @@ impl<'a, 'b, N: Display + Hash + Eq> RuleCompiler<'a, 'b, N> {
         pos: Value,
         pred: impl FnOnce(&mut FunctionBuilder<'b>, Value) -> Value,
     ) -> Value {
+        let len = self.load_input_len();
+        let in_bounds = self.builder.ins().icmp(IntCC::UnsignedLessThan, pos, len);
+
+        let load_block = self.builder.create_block();
+        let slow_block = self.builder.create_block();
+        let check_block = self.builder.create_block();
+        self.builder.append_block_param(check_block, self.ptr_ty); // next
+        self.builder.append_block_param(check_block, types::I32); // ch
+        let merge = self.builder.create_block();
+        self.builder.append_block_param(merge, self.ptr_ty);
+
+        let neg1 = self.builder.ins().iconst(self.ptr_ty, -1);
+        self.builder
+            .ins()
+            .brif(in_bounds, load_block, &[], merge, &[neg1.into()]);
+
+        // Fast path: single-byte ASCII without FFI.
+        self.builder.switch_to_block(load_block);
+        self.builder.seal_block(load_block);
+        let base = self.load_input_ptr();
+        let addr = self.builder.ins().iadd(base, pos);
+        let byte = self
+            .builder
+            .ins()
+            .load(types::I8, MachMemFlags::trusted(), addr, 0);
+        let ascii_limit = self.builder.ins().iconst(types::I8, 0x80);
+        let is_ascii = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, byte, ascii_limit);
+        let ascii_ch = self.builder.ins().uextend(types::I32, byte);
+        let next_ascii = self.builder.ins().iadd_imm_s(pos, 1);
+        self.builder.ins().brif(
+            is_ascii,
+            check_block,
+            &[next_ascii.into(), ascii_ch.into()],
+            slow_block,
+            &[],
+        );
+
+        // Slow path: multi-byte UTF-8 via FFI.
+        self.builder.switch_to_block(slow_block);
+        self.builder.seal_block(slow_block);
         let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
             4,
@@ -1866,29 +2783,31 @@ impl<'a, 'b, N: Display + Hash + Eq> RuleCompiler<'a, 'b, N> {
             .builder
             .ins()
             .call(fref, &[self.ctx_val, pos, out_ptr]);
-        let next = self.builder.inst_results(call)[0];
-
+        let next_slow = self.builder.inst_results(call)[0];
         let zero = self.builder.ins().iconst(self.ptr_ty, 0);
         let ok = self
             .builder
             .ins()
-            .icmp(IntCC::SignedGreaterThanOrEqual, next, zero);
-
-        let check_block = self.builder.create_block();
-        let merge = self.builder.create_block();
-        self.builder.append_block_param(merge, self.ptr_ty);
-
-        let neg1 = self.builder.ins().iconst(self.ptr_ty, -1);
+            .icmp(IntCC::SignedGreaterThanOrEqual, next_slow, zero);
+        let load_slow_ch = self.builder.create_block();
         self.builder
             .ins()
-            .brif(ok, check_block, &[], merge, &[neg1.into()]);
+            .brif(ok, load_slow_ch, &[], merge, &[neg1.into()]);
 
-        self.builder.switch_to_block(check_block);
-        self.builder.seal_block(check_block);
-        let ch = self
+        self.builder.switch_to_block(load_slow_ch);
+        self.builder.seal_block(load_slow_ch);
+        let slow_ch = self
             .builder
             .ins()
             .load(types::I32, MachMemFlags::trusted(), out_ptr, 0);
+        self.builder
+            .ins()
+            .jump(check_block, &[next_slow.into(), slow_ch.into()]);
+
+        self.builder.switch_to_block(check_block);
+        self.builder.seal_block(check_block);
+        let next = self.builder.block_params(check_block)[0];
+        let ch = self.builder.block_params(check_block)[1];
         let matched = pred(self.builder, ch);
         let res = self.builder.ins().select(matched, next, neg1);
         self.builder.ins().jump(merge, &[res.into()]);

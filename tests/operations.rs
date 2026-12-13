@@ -375,3 +375,193 @@ fn validation_checks_new_atoms_and_combinators() {
         }));
     }
 }
+
+fn collect_raw_stream(
+    set: ParserSet<&'static str>,
+    input: &[u8],
+) -> Vec<Result<Event<&'static str>, ParseError>> {
+    let interp = set
+        .clone()
+        .compile_with(&InterpreterCompiler)
+        .expect("interpreter compile");
+    let interp_items: Vec<_> = interp.run(input).collect();
+
+    #[cfg(feature = "cranelift")]
+    {
+        use bunce::{JitCompiler, OptLevel};
+        let jit = set
+            .compile_with(&JitCompiler::new().with_opt_level(OptLevel::Speed))
+            .expect("JIT compile");
+        let jit_items: Vec<_> = jit.run(input).collect();
+        assert_eq!(jit_items, interp_items, "JIT and Interpreter streams diverged");
+    }
+
+    interp_items
+}
+
+#[test]
+fn streams_committed_events_before_trailing_parse_error() {
+    let mut set = ParserSet::with_entry("doc");
+    set.add_rule(
+        "item",
+        Node::sequence(vec![
+            Node::byte_run(ByteClass::new().range(b'a'..=b'z'), 1, None),
+            Node::raw_bytes(BytePattern::Byte(b'\n')).with_exported(false),
+        ]),
+    );
+    set.add_rule(
+        "doc",
+        Node::sequence(vec![
+            Node::one_or_more(Node::rule_ref("item")),
+            Node::eof().with_exported(false),
+        ]),
+    );
+
+    // Two valid items followed by an invalid tail: committed items are streamed
+    // before the trailing EOF error is yielded.
+    let items = collect_raw_stream(set, b"abc\ndef\n!!!");
+    assert_eq!(
+        items,
+        vec![
+            Ok(Event::Enter {
+                rule: "doc",
+                location: 0,
+            }),
+            Ok(Event::Enter {
+                rule: "item",
+                location: 0,
+            }),
+            Ok(Event::Token {
+                span: Span::new(0, 3),
+            }),
+            Ok(Event::Exit {
+                rule: "item",
+                span: Span::new(0, 4),
+            }),
+            Ok(Event::Enter {
+                rule: "item",
+                location: 4,
+            }),
+            Ok(Event::Token {
+                span: Span::new(4, 7),
+            }),
+            Ok(Event::Exit {
+                rule: "item",
+                span: Span::new(4, 8),
+            }),
+            Err(ParseError {
+                location: 8,
+                expected: Vec::new(),
+            }),
+        ]
+    );
+}
+
+#[test]
+fn speculative_backtracking_branches_never_leak_events() {
+    let mut set = ParserSet::with_entry("root");
+    set.add_rule(
+        "root",
+        Node::choice(vec![
+            Node::sequence(vec![
+                Node::unicode(UnicodePattern::Str("ab".into())),
+                Node::unicode(UnicodePattern::Char('X')),
+            ]),
+            Node::sequence(vec![
+                Node::unicode(UnicodePattern::Str("ab".into())),
+                Node::unicode(UnicodePattern::Char('Y')),
+            ]),
+        ]),
+    );
+
+    // First branch fails after matching "ab"; its speculative token must not leak.
+    let ok_items = collect_raw_stream(set.clone(), b"abY");
+    assert_eq!(
+        ok_items,
+        vec![
+            Ok(Event::Enter {
+                rule: "root",
+                location: 0,
+            }),
+            Ok(Event::Token {
+                span: Span::new(0, 2),
+            }),
+            Ok(Event::Token {
+                span: Span::new(2, 3),
+            }),
+            Ok(Event::Exit {
+                rule: "root",
+                span: Span::new(0, 3),
+            }),
+        ]
+    );
+
+    // On "abZ", first branch rolls back cleanly; second (last) branch streams its
+    // committed "ab" token and then yields the parse error at offset 2.
+    let err_items = collect_raw_stream(set, b"abZ");
+    assert_eq!(
+        err_items,
+        vec![
+            Ok(Event::Enter {
+                rule: "root",
+                location: 0,
+            }),
+            Ok(Event::Token {
+                span: Span::new(0, 2),
+            }),
+            Err(ParseError {
+                location: 2,
+                expected: Vec::new(),
+            }),
+        ]
+    );
+}
+
+#[test]
+fn streaming_supports_early_stop_without_consuming_full_input() {
+    let mut set = ParserSet::with_entry("stream");
+    set.add_rule("item", Node::raw_bytes(BytePattern::Byte(b'a')));
+    set.add_rule("stream", Node::zero_or_more(Node::rule_ref("item")));
+
+    let input = vec![b'a'; 100_000];
+    let expected = vec![
+        Event::Enter {
+            rule: "stream",
+            location: 0,
+        },
+        Event::Enter {
+            rule: "item",
+            location: 0,
+        },
+        Event::Token {
+            span: Span::new(0, 1),
+        },
+        Event::Exit {
+            rule: "item",
+            span: Span::new(0, 1),
+        },
+    ];
+
+    let interp = set
+        .clone()
+        .compile_with(&InterpreterCompiler)
+        .expect("interpreter compile");
+    let first_four: Vec<_> = interp
+        .run(&input)
+        .take(4)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("first item");
+    assert_eq!(first_four, expected);
+
+    #[cfg(feature = "cranelift")]
+    {
+        use bunce::JitCompiler;
+        let jit = set.compile_with(&JitCompiler::new()).expect("JIT compile");
+        let jit_first_four: Vec<_> = jit
+            .run(&input)
+            .take(4)
+            .collect::<Result<Vec<_>, _>>()
+            .expect("JIT first item");
+        assert_eq!(jit_first_four, expected);
+    }
+}
