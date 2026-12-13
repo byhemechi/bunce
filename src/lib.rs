@@ -1,6 +1,7 @@
 pub mod atom;
 pub mod combinator;
 pub mod compiler;
+pub mod ebnf;
 pub mod interpreter;
 #[cfg(feature = "cranelift")]
 pub mod jit;
@@ -12,6 +13,7 @@ pub mod tree;
 pub use atom::{Atom, BytePattern, UnicodePattern};
 pub use combinator::{Combinator, Node};
 pub use compiler::Compiler;
+pub use ebnf::{EbnfCompileError, EbnfError};
 pub use interpreter::{
     CompileError, Interpreter, InterpreterCompiler, InterpreterOutput, ParseError,
 };

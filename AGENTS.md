@@ -11,6 +11,7 @@
 - `src/atom.rs` — Raw-byte (`BytePattern`) and Unicode (`UnicodePattern`) terminal atoms (`Atom`).
 - `src/combinator.rs` — Combinator expressions (`Combinator<N>`) and `Node<N>` builders / `Display` formatting.
 - `src/parser_set.rs` — `ParserSet<N>`, `ValidationError<N>`, grammar validation, and `compile_with`.
+- `src/ebnf.rs` — W3C / Fluent-style EBNF parser (`ebnf::parse`, `ebnf::parse_with_entry`, `ebnf::compile`, `ebnf::compile_with_entry`, `EbnfError`, `EbnfCompileError`).
 - `src/compiler.rs` — `Compiler<N>` trait for backend compilers that lower a `ParserSet<N>` into a `Program<N>`.
 - `src/program.rs` — `Program<N>` trait for executable backend programs streaming `ProgramOutput<N>`.
 - `src/output.rs` — `Location`, `Span`, `Event<N>`, and the fallible `ProgramOutput<N>` iterator trait.
