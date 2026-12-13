@@ -10,7 +10,7 @@ pub mod parser_set;
 pub mod program;
 pub mod tree;
 
-pub use atom::{Atom, BytePattern, UnicodePattern};
+pub use atom::{Atom, ByteClass, BytePattern, ByteRange, UnicodeClass, UnicodePattern, UnicodeRange};
 pub use combinator::{Combinator, Node};
 pub use compiler::Compiler;
 pub use ebnf::{EbnfCompileError, EbnfError};

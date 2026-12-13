@@ -13,7 +13,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 
-use crate::atom::{Atom, BytePattern, UnicodePattern};
+use crate::atom::{Atom, ByteClass, BytePattern, UnicodeClass, UnicodePattern, UnicodeRange};
 use crate::combinator::{Combinator, Node};
 use crate::compiler::Compiler;
 use crate::interpreter::ParseError;
@@ -71,6 +71,7 @@ pub struct JitProgram<N: Display + Hash> {
     _module: JITModule,
     _literals: Vec<Box<[u8]>>,
     rules: Vec<N>,
+    labels: Vec<String>,
     entry_fn: EntryFn,
 }
 
@@ -149,11 +150,13 @@ impl<N: Display + Hash + Eq + Clone> Program<N> for JitProgram<N> {
 
     fn run<'a>(&'a self, input: &'a [u8]) -> Self::Output<'a> {
         let mut raw_events: Vec<RawEvent> = Vec::new();
+        let mut expected_ids: Vec<usize> = Vec::new();
         let mut ctx = JitContext {
             input_ptr: input.as_ptr(),
             input_len: input.len(),
             events_ptr: &mut raw_events,
             furthest_error: 0,
+            expected_ptr: &mut expected_ids,
             in_negative_lookahead: 0,
         };
 
@@ -186,8 +189,13 @@ impl<N: Display + Hash + Eq + Clone> Program<N> for JitProgram<N> {
                 })
                 .collect()
         } else {
+            let expected = expected_ids
+                .into_iter()
+                .map(|id| self.labels[id].clone())
+                .collect();
             vec![Err(ParseError {
                 location: ctx.furthest_error,
+                expected,
             })]
         };
 
@@ -224,6 +232,7 @@ struct JitContext {
     input_len: usize,
     events_ptr: *mut Vec<RawEvent>,
     furthest_error: usize,
+    expected_ptr: *mut Vec<usize>,
     in_negative_lookahead: usize,
 }
 
@@ -269,6 +278,24 @@ unsafe extern "C" fn bunce_record_failure(ctx: *mut JitContext, pos: usize) {
         let c = &mut *ctx;
         if c.in_negative_lookahead == 0 && pos > c.furthest_error {
             c.furthest_error = pos;
+            (*c.expected_ptr).clear();
+        }
+    }
+}
+
+unsafe extern "C" fn bunce_record_label(ctx: *mut JitContext, pos: usize, label_id: usize) {
+    unsafe {
+        let c = &mut *ctx;
+        if c.in_negative_lookahead != 0 {
+            return;
+        }
+        let expected = &mut *c.expected_ptr;
+        if pos > c.furthest_error {
+            c.furthest_error = pos;
+            expected.clear();
+            expected.push(label_id);
+        } else if pos == c.furthest_error && !expected.contains(&label_id) {
+            expected.push(label_id);
         }
     }
 }
@@ -350,6 +377,7 @@ struct RuntimeFuncs {
     emit_exit: FuncId,
     emit_token: FuncId,
     record_failure: FuncId,
+    record_label: FuncId,
     set_neg: FuncId,
     decode_utf8: FuncId,
     match_bytes: FuncId,
@@ -384,6 +412,7 @@ fn compile_parser<N: Display + Hash + Eq + Clone>(
     jit_builder.symbol("bunce_emit_exit", bunce_emit_exit as *const u8);
     jit_builder.symbol("bunce_emit_token", bunce_emit_token as *const u8);
     jit_builder.symbol("bunce_record_failure", bunce_record_failure as *const u8);
+    jit_builder.symbol("bunce_record_label", bunce_record_label as *const u8);
     jit_builder.symbol("bunce_set_neg", bunce_set_neg as *const u8);
     jit_builder.symbol("bunce_decode_utf8", bunce_decode_utf8 as *const u8);
     jit_builder.symbol("bunce_match_bytes", bunce_match_bytes as *const u8);
@@ -416,6 +445,8 @@ fn compile_parser<N: Display + Hash + Eq + Clone>(
     }
 
     let mut literals: Vec<Box<[u8]>> = Vec::new();
+    let mut labels: Vec<String> = Vec::new();
+    let mut label_ids: HashMap<String, usize> = HashMap::new();
     let mut builder_ctx = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
 
@@ -449,6 +480,8 @@ fn compile_parser<N: Display + Hash + Eq + Clone>(
                 rule_ids: &rule_ids,
                 rule_funcs: &rule_funcs,
                 literals: &mut literals,
+                labels: &mut labels,
+                label_ids: &mut label_ids,
                 func_refs: HashMap::new(),
             };
 
@@ -477,6 +510,7 @@ fn compile_parser<N: Display + Hash + Eq + Clone>(
         _module: module,
         _literals: literals,
         rules,
+        labels,
         entry_fn,
     })
 }
@@ -505,6 +539,7 @@ fn declare_runtime<N: Display + Hash>(
         emit_exit: decl("bunce_emit_exit", &[ptr_ty, ptr_ty, ptr_ty, ptr_ty], None)?,
         emit_token: decl("bunce_emit_token", &[ptr_ty, ptr_ty, ptr_ty], None)?,
         record_failure: decl("bunce_record_failure", &[ptr_ty, ptr_ty], None)?,
+        record_label: decl("bunce_record_label", &[ptr_ty, ptr_ty, ptr_ty], None)?,
         set_neg: decl("bunce_set_neg", &[ptr_ty, ptr_ty], None)?,
         decode_utf8: decl("bunce_decode_utf8", &[ptr_ty, ptr_ty, ptr_ty], Some(ptr_ty))?,
         match_bytes: decl(
@@ -530,6 +565,8 @@ struct RuleCompiler<'a, 'b, N: Display + Hash> {
     rule_ids: &'a HashMap<N, usize>,
     rule_funcs: &'a [FuncId],
     literals: &'a mut Vec<Box<[u8]>>,
+    labels: &'a mut Vec<String>,
+    label_ids: &'a mut HashMap<String, usize>,
     func_refs: HashMap<FuncId, cranelift_codegen::ir::FuncRef>,
 }
 
@@ -557,6 +594,22 @@ impl<'a, 'b, N: Display + Hash + Eq> RuleCompiler<'a, 'b, N> {
     fn call_record_failure(&mut self, pos: Value) {
         let fref = self.func_ref(self.runtime.record_failure);
         self.builder.ins().call(fref, &[self.ctx_val, pos]);
+    }
+
+    fn intern_label(&mut self, label: &str) -> usize {
+        if let Some(&id) = self.label_ids.get(label) {
+            return id;
+        }
+        let id = self.labels.len();
+        self.labels.push(label.to_owned());
+        self.label_ids.insert(label.to_owned(), id);
+        id
+    }
+
+    fn call_record_label(&mut self, pos: Value, label_id: usize) {
+        let fref = self.func_ref(self.runtime.record_label);
+        let lid = self.builder.ins().iconst(self.ptr_ty, label_id as i64);
+        self.builder.ins().call(fref, &[self.ctx_val, pos, lid]);
     }
 
     fn call_set_neg(&mut self, delta: i64) {
@@ -968,6 +1021,182 @@ impl<'a, 'b, N: Display + Hash + Eq> RuleCompiler<'a, 'b, N> {
                 self.builder.seal_block(merge);
                 self.builder.block_params(merge)[0]
             }
+            Combinator::Eventually(target) => {
+                let saved_events = match emit {
+                    EmitMode::Dynamic(_) => Some(self.call_events_len()),
+                    EmitMode::Silent => None,
+                };
+                self.call_set_neg(1);
+
+                let loop_header = self.builder.create_block();
+                self.builder.append_block_param(loop_header, self.ptr_ty);
+                let merge = self.builder.create_block();
+                self.builder.append_block_param(merge, self.ptr_ty);
+
+                self.builder.ins().jump(loop_header, &[pos.into()]);
+
+                self.builder.switch_to_block(loop_header);
+                let cursor = self.builder.block_params(loop_header)[0];
+
+                let end = self.compile_node(target, cursor, emit);
+                let zero = self.builder.ins().iconst(self.ptr_ty, 0);
+                let ok = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::SignedGreaterThanOrEqual, end, zero);
+
+                let found_block = self.builder.create_block();
+                let miss_block = self.builder.create_block();
+                self.builder
+                    .ins()
+                    .brif(ok, found_block, &[], miss_block, &[]);
+
+                self.builder.switch_to_block(found_block);
+                self.builder.seal_block(found_block);
+                self.call_set_neg(-1);
+                self.builder.ins().jump(merge, &[end.into()]);
+
+                self.builder.switch_to_block(miss_block);
+                self.builder.seal_block(miss_block);
+                if let Some(saved) = saved_events {
+                    self.call_events_truncate(saved);
+                }
+                let input_len = self.load_input_len();
+                let can_advance = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThan, cursor, input_len);
+                let one = self.builder.ins().iconst(self.ptr_ty, 1);
+                let next_cursor = self.builder.ins().iadd(cursor, one);
+                let fail_block = self.builder.create_block();
+                self.builder.ins().brif(
+                    can_advance,
+                    loop_header,
+                    &[next_cursor.into()],
+                    fail_block,
+                    &[],
+                );
+                self.builder.seal_block(loop_header);
+
+                self.builder.switch_to_block(fail_block);
+                self.builder.seal_block(fail_block);
+                self.call_set_neg(-1);
+                self.call_record_failure(pos);
+                let neg1 = self.builder.ins().iconst(self.ptr_ty, -1);
+                self.builder.ins().jump(merge, &[neg1.into()]);
+
+                self.builder.switch_to_block(merge);
+                self.builder.seal_block(merge);
+                self.builder.block_params(merge)[0]
+            }
+            Combinator::RepeatUntil { node, until } => {
+                let loop_header = self.builder.create_block();
+                self.builder.append_block_param(loop_header, self.ptr_ty);
+                let done_block = self.builder.create_block();
+                self.builder.append_block_param(done_block, self.ptr_ty);
+
+                self.builder.ins().jump(loop_header, &[pos.into()]);
+
+                self.builder.switch_to_block(loop_header);
+                let cursor = self.builder.block_params(loop_header)[0];
+
+                // Probe `until` without consuming input or recording failures.
+                self.call_set_neg(1);
+                let stop_res = self.compile_node(until, cursor, EmitMode::Silent);
+                self.call_set_neg(-1);
+                let zero = self.builder.ins().iconst(self.ptr_ty, 0);
+                let stop = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::SignedGreaterThanOrEqual, stop_res, zero);
+
+                let step_block = self.builder.create_block();
+                self.builder
+                    .ins()
+                    .brif(stop, done_block, &[cursor.into()], step_block, &[]);
+
+                self.builder.switch_to_block(step_block);
+                self.builder.seal_block(step_block);
+                let saved_iter = match emit {
+                    EmitMode::Dynamic(_) => Some(self.call_events_len()),
+                    EmitMode::Silent => None,
+                };
+                let next = self.compile_node(node, cursor, emit);
+                let advanced = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::SignedGreaterThan, next, cursor);
+
+                let break_block = self.builder.create_block();
+                self.builder
+                    .ins()
+                    .brif(advanced, loop_header, &[next.into()], break_block, &[]);
+                self.builder.seal_block(loop_header);
+
+                self.builder.switch_to_block(break_block);
+                self.builder.seal_block(break_block);
+                if let Some(saved) = saved_iter {
+                    self.call_events_truncate(saved);
+                }
+                self.builder.ins().jump(done_block, &[cursor.into()]);
+
+                self.builder.switch_to_block(done_block);
+                self.builder.seal_block(done_block);
+                self.builder.block_params(done_block)[0]
+            }
+            Combinator::Recognize(inner) => {
+                let end = self.compile_node(inner, pos, EmitMode::Silent);
+                let zero = self.builder.ins().iconst(self.ptr_ty, 0);
+                let ok = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::SignedGreaterThanOrEqual, end, zero);
+
+                let ok_block = self.builder.create_block();
+                let merge = self.builder.create_block();
+                self.builder.append_block_param(merge, self.ptr_ty);
+
+                let neg1 = self.builder.ins().iconst(self.ptr_ty, -1);
+                self.builder
+                    .ins()
+                    .brif(ok, ok_block, &[], merge, &[neg1.into()]);
+
+                self.builder.switch_to_block(ok_block);
+                self.builder.seal_block(ok_block);
+                self.emit_token_if(emit, pos, end);
+                self.builder.ins().jump(merge, &[end.into()]);
+
+                self.builder.switch_to_block(merge);
+                self.builder.seal_block(merge);
+                self.builder.block_params(merge)[0]
+            }
+            Combinator::Label { node, label } => {
+                let label_id = self.intern_label(label);
+                let end = self.compile_node(node, pos, emit);
+                let zero = self.builder.ins().iconst(self.ptr_ty, 0);
+                let ok = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::SignedGreaterThanOrEqual, end, zero);
+
+                let fail_block = self.builder.create_block();
+                let merge = self.builder.create_block();
+                self.builder.append_block_param(merge, self.ptr_ty);
+
+                self.builder
+                    .ins()
+                    .brif(ok, merge, &[end.into()], fail_block, &[]);
+
+                self.builder.switch_to_block(fail_block);
+                self.builder.seal_block(fail_block);
+                self.call_record_label(pos, label_id);
+                let neg1 = self.builder.ins().iconst(self.ptr_ty, -1);
+                self.builder.ins().jump(merge, &[neg1.into()]);
+
+                self.builder.switch_to_block(merge);
+                self.builder.seal_block(merge);
+                self.builder.block_params(merge)[0]
+            }
         }
     }
 
@@ -1224,6 +1453,26 @@ impl<'a, 'b, N: Display + Hash + Eq> RuleCompiler<'a, 'b, N> {
                     })
                 }
                 BytePattern::Bytes(bytes) => self.compile_byte_slice_match(pos, bytes),
+                BytePattern::Class(class) => self.compile_byte_class_match(pos, class),
+                BytePattern::Take(count) => {
+                    if *count == 0 {
+                        return pos;
+                    }
+                    let len = self.load_input_len();
+                    let remaining = self.builder.ins().isub(len, pos);
+                    let need = self.builder.ins().iconst(self.ptr_ty, *count as i64);
+                    let ok = self
+                        .builder
+                        .ins()
+                        .icmp(IntCC::UnsignedGreaterThanOrEqual, remaining, need);
+                    let next = self.builder.ins().iadd(pos, need);
+                    let neg1 = self.builder.ins().iconst(self.ptr_ty, -1);
+                    self.builder.ins().select(ok, next, neg1)
+                }
+                BytePattern::Run { class, min, max } => {
+                    let table = class.to_table();
+                    self.compile_byte_table_run(pos, &table, *min, *max)
+                }
             },
             Atom::Unicode(pat) => match pat {
                 UnicodePattern::Str(s) => self.compile_byte_slice_match(pos, s.as_bytes()),
@@ -1307,8 +1556,235 @@ impl<'a, 'b, N: Display + Hash + Eq> RuleCompiler<'a, 'b, N> {
                         })
                     }
                 }
+                UnicodePattern::Class(class) => {
+                    if class.is_ascii_only() {
+                        let table = unicode_ascii_table(class);
+                        self.compile_byte_table_match(pos, &table)
+                    } else {
+                        self.compile_unicode_char_pred(pos, |builder, ch| {
+                            emit_unicode_class_pred(builder, ch, class)
+                        })
+                    }
+                }
+                UnicodePattern::Run { class, min, max } => {
+                    if class.is_ascii_only() {
+                        let table = unicode_ascii_table(class);
+                        self.compile_byte_table_run(pos, &table, *min, *max)
+                    } else {
+                        self.compile_unicode_class_run(pos, class, *min, *max)
+                    }
+                }
             },
         }
+    }
+
+    fn alloc_byte_table(&mut self, table: &[u8; 256]) -> i64 {
+        let boxed: Box<[u8]> = table.to_vec().into_boxed_slice();
+        let ptr = boxed.as_ptr() as usize as i64;
+        self.literals.push(boxed);
+        ptr
+    }
+
+    fn compile_byte_class_match(&mut self, pos: Value, class: &ByteClass) -> Value {
+        let table = class.to_table();
+        self.compile_byte_table_match(pos, &table)
+    }
+
+    fn compile_byte_table_match(&mut self, pos: Value, table: &[u8; 256]) -> Value {
+        let tbl_ptr = self.alloc_byte_table(table);
+        let ptr_ty = self.ptr_ty;
+        self.compile_single_byte_pred(pos, |builder, byte| {
+            let idx = builder.ins().uextend(ptr_ty, byte);
+            let base = builder.ins().iconst(ptr_ty, tbl_ptr);
+            let addr = builder.ins().iadd(base, idx);
+            builder
+                .ins()
+                .load(types::I8, MachMemFlags::trusted(), addr, 0)
+        })
+    }
+
+    fn compile_byte_table_run(
+        &mut self,
+        pos: Value,
+        table: &[u8; 256],
+        min: usize,
+        max: Option<usize>,
+    ) -> Value {
+        let tbl_ptr = self.alloc_byte_table(table);
+        let input_len = self.load_input_len();
+        let remaining = self.builder.ins().isub(input_len, pos);
+
+        let limit = match max {
+            Some(m) => {
+                let m_val = self.builder.ins().iconst(self.ptr_ty, m as i64);
+                let rem_lt = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThan, remaining, m_val);
+                self.builder.ins().select(rem_lt, remaining, m_val)
+            }
+            None => remaining,
+        };
+
+        let input_ptr = self.load_input_ptr();
+        let tbl_base = self.builder.ins().iconst(self.ptr_ty, tbl_ptr);
+
+        let loop_header = self.builder.create_block();
+        self.builder.append_block_param(loop_header, self.ptr_ty); // count
+        let done_block = self.builder.create_block();
+        self.builder.append_block_param(done_block, self.ptr_ty); // final_count
+
+        let zero = self.builder.ins().iconst(self.ptr_ty, 0);
+        self.builder.ins().jump(loop_header, &[zero.into()]);
+
+        self.builder.switch_to_block(loop_header);
+        let count = self.builder.block_params(loop_header)[0];
+
+        let has_more = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, count, limit);
+        let check_block = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(has_more, check_block, &[], done_block, &[count.into()]);
+
+        self.builder.switch_to_block(check_block);
+        self.builder.seal_block(check_block);
+        let cur_pos = self.builder.ins().iadd(pos, count);
+        let byte_addr = self.builder.ins().iadd(input_ptr, cur_pos);
+        let byte = self
+            .builder
+            .ins()
+            .load(types::I8, MachMemFlags::trusted(), byte_addr, 0);
+        let byte_idx = self.builder.ins().uextend(self.ptr_ty, byte);
+        let tbl_addr = self.builder.ins().iadd(tbl_base, byte_idx);
+        let matched = self
+            .builder
+            .ins()
+            .load(types::I8, MachMemFlags::trusted(), tbl_addr, 0);
+
+        let one = self.builder.ins().iconst(self.ptr_ty, 1);
+        let next_count = self.builder.ins().iadd(count, one);
+        self.builder.ins().brif(
+            matched,
+            loop_header,
+            &[next_count.into()],
+            done_block,
+            &[count.into()],
+        );
+        self.builder.seal_block(loop_header);
+
+        self.builder.switch_to_block(done_block);
+        self.builder.seal_block(done_block);
+        let final_count = self.builder.block_params(done_block)[0];
+        let min_val = self.builder.ins().iconst(self.ptr_ty, min as i64);
+        let enough = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, final_count, min_val);
+        let end_pos = self.builder.ins().iadd(pos, final_count);
+        let neg1 = self.builder.ins().iconst(self.ptr_ty, -1);
+        self.builder.ins().select(enough, end_pos, neg1)
+    }
+
+    fn compile_unicode_class_run(
+        &mut self,
+        pos: Value,
+        class: &UnicodeClass,
+        min: usize,
+        max: Option<usize>,
+    ) -> Value {
+        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            4,
+            2,
+        ));
+        let out_ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+        let decode_fref = self.func_ref(self.runtime.decode_utf8);
+
+        let loop_header = self.builder.create_block();
+        self.builder.append_block_param(loop_header, self.ptr_ty); // cursor
+        self.builder.append_block_param(loop_header, self.ptr_ty); // count
+        let done_block = self.builder.create_block();
+        self.builder.append_block_param(done_block, self.ptr_ty); // final_cursor
+        self.builder.append_block_param(done_block, self.ptr_ty); // final_count
+
+        let zero = self.builder.ins().iconst(self.ptr_ty, 0);
+        self.builder
+            .ins()
+            .jump(loop_header, &[pos.into(), zero.into()]);
+
+        self.builder.switch_to_block(loop_header);
+        let cursor = self.builder.block_params(loop_header)[0];
+        let count = self.builder.block_params(loop_header)[1];
+
+        if let Some(m) = max {
+            let m_val = self.builder.ins().iconst(self.ptr_ty, m as i64);
+            let under_max = self
+                .builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThan, count, m_val);
+            let decode_block = self.builder.create_block();
+            self.builder.ins().brif(
+                under_max,
+                decode_block,
+                &[],
+                done_block,
+                &[cursor.into(), count.into()],
+            );
+            self.builder.switch_to_block(decode_block);
+            self.builder.seal_block(decode_block);
+        }
+
+        let call = self
+            .builder
+            .ins()
+            .call(decode_fref, &[self.ctx_val, cursor, out_ptr]);
+        let next_cursor = self.builder.inst_results(call)[0];
+        let decoded = self
+            .builder
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, next_cursor, zero);
+
+        let check_block = self.builder.create_block();
+        self.builder.ins().brif(
+            decoded,
+            check_block,
+            &[],
+            done_block,
+            &[cursor.into(), count.into()],
+        );
+
+        self.builder.switch_to_block(check_block);
+        self.builder.seal_block(check_block);
+        let ch = self
+            .builder
+            .ins()
+            .load(types::I32, MachMemFlags::trusted(), out_ptr, 0);
+        let matched = emit_unicode_class_pred(self.builder, ch, class);
+        let one = self.builder.ins().iconst(self.ptr_ty, 1);
+        let next_count = self.builder.ins().iadd(count, one);
+        self.builder.ins().brif(
+            matched,
+            loop_header,
+            &[next_cursor.into(), next_count.into()],
+            done_block,
+            &[cursor.into(), count.into()],
+        );
+        self.builder.seal_block(loop_header);
+
+        self.builder.switch_to_block(done_block);
+        self.builder.seal_block(done_block);
+        let final_cursor = self.builder.block_params(done_block)[0];
+        let final_count = self.builder.block_params(done_block)[1];
+        let min_val = self.builder.ins().iconst(self.ptr_ty, min as i64);
+        let enough = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, final_count, min_val);
+        let neg1 = self.builder.ins().iconst(self.ptr_ty, -1);
+        self.builder.ins().select(enough, final_cursor, neg1)
     }
 
     fn compile_byte_slice_match(&mut self, pos: Value, bytes: &[u8]) -> Value {
@@ -1423,6 +1899,68 @@ impl<'a, 'b, N: Display + Hash + Eq> RuleCompiler<'a, 'b, N> {
     }
 }
 
+fn unicode_ascii_table(class: &UnicodeClass) -> [u8; 256] {
+    let mut table = [0u8; 256];
+    for b in 0u8..=0x7F {
+        if class.matches(b as char) {
+            table[b as usize] = 1;
+        }
+    }
+    table
+}
+
+fn emit_unicode_range_pred(
+    builder: &mut FunctionBuilder<'_>,
+    ch: Value,
+    item: &UnicodeRange,
+) -> Value {
+    match item {
+        UnicodeRange::Char(c) => {
+            let expected = builder.ins().iconst(types::I32, *c as u32 as i64);
+            builder.ins().icmp(IntCC::Equal, ch, expected)
+        }
+        UnicodeRange::Range(range) => {
+            let lo = builder.ins().iconst(types::I32, *range.start() as u32 as i64);
+            let hi = builder.ins().iconst(types::I32, *range.end() as u32 as i64);
+            let ge = builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, ch, lo);
+            let le = builder.ins().icmp(IntCC::UnsignedLessThanOrEqual, ch, hi);
+            builder.ins().band(ge, le)
+        }
+    }
+}
+
+fn emit_unicode_class_pred(
+    builder: &mut FunctionBuilder<'_>,
+    ch: Value,
+    class: &UnicodeClass,
+) -> Value {
+    let included = if class.include.is_empty() {
+        builder.ins().iconst(types::I8, 1)
+    } else {
+        let mut acc = builder.ins().iconst(types::I8, 0);
+        for item in &class.include {
+            let m = emit_unicode_range_pred(builder, ch, item);
+            acc = builder.ins().bor(acc, m);
+        }
+        acc
+    };
+
+    if class.exclude.is_empty() {
+        included
+    } else {
+        let mut excluded = builder.ins().iconst(types::I8, 0);
+        for item in &class.exclude {
+            let m = emit_unicode_range_pred(builder, ch, item);
+            excluded = builder.ins().bor(excluded, m);
+        }
+        let zero = builder.ins().iconst(types::I8, 0);
+        let not_excluded = builder.ins().icmp(IntCC::Equal, excluded, zero);
+        builder.ins().band(included, not_excluded)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1502,6 +2040,12 @@ mod tests {
             .run(b"hi!")
             .collect::<Result<Vec<_>, _>>()
             .unwrap_err();
-        assert_eq!(err, ParseError { location: 2 });
+        assert_eq!(
+            err,
+            ParseError {
+                location: 2,
+                expected: Vec::new(),
+            }
+        );
     }
 }

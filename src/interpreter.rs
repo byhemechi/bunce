@@ -36,11 +36,22 @@ impl<N: Display + Hash + fmt::Debug> std::error::Error for CompileError<N> {}
 pub struct ParseError {
     /// Furthest byte offset reached before parsing failed.
     pub location: Location,
+    /// Human-readable expected label(s) recorded at `location`, if any [`Combinator::Label`] failed there.
+    pub expected: Vec<String>,
 }
 
 impl Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "parse failed at byte offset {}", self.location)
+        if self.expected.is_empty() {
+            write!(f, "parse failed at byte offset {}", self.location)
+        } else {
+            write!(
+                f,
+                "parse failed at byte offset {}: expected {}",
+                self.location,
+                self.expected.join(", ")
+            )
+        }
     }
 }
 
@@ -117,6 +128,7 @@ impl<N: Display + Hash + Eq + Clone> Program<N> for Interpreter<N> {
             input,
             events: Vec::new(),
             furthest_error: 0,
+            expected: Vec::new(),
             in_negative_lookahead: false,
         };
 
@@ -125,6 +137,7 @@ impl<N: Display + Hash + Eq + Clone> Program<N> for Interpreter<N> {
             Some(_) => runner.events.into_iter().map(Ok).collect(),
             None => vec![Err(ParseError {
                 location: runner.furthest_error,
+                expected: runner.expected,
             })],
         };
 
@@ -139,6 +152,7 @@ struct Runner<'a, N: Display + Hash> {
     input: &'a [u8],
     events: Vec<Event<N>>,
     furthest_error: Location,
+    expected: Vec<String>,
     in_negative_lookahead: bool,
 }
 
@@ -146,6 +160,20 @@ impl<'a, N: Display + Hash + Eq + Clone> Runner<'a, N> {
     fn record_failure(&mut self, pos: Location) {
         if !self.in_negative_lookahead && pos > self.furthest_error {
             self.furthest_error = pos;
+            self.expected.clear();
+        }
+    }
+
+    fn record_labeled_failure(&mut self, pos: Location, label: &str) {
+        if self.in_negative_lookahead {
+            return;
+        }
+        if pos > self.furthest_error {
+            self.furthest_error = pos;
+            self.expected.clear();
+            self.expected.push(label.to_owned());
+        } else if pos == self.furthest_error && !self.expected.iter().any(|l| l == label) {
+            self.expected.push(label.to_owned());
         }
     }
 
@@ -338,6 +366,65 @@ impl<'a, N: Display + Hash + Eq + Clone> Runner<'a, N> {
                     Some(pos)
                 }
             }
+            Combinator::Eventually(target) => {
+                let saved_events = self.events.len();
+                let prev_neg = self.in_negative_lookahead;
+                self.in_negative_lookahead = true;
+                let mut cursor = pos;
+                loop {
+                    if let Some(end) = self.eval_node(target, cursor, emit) {
+                        self.in_negative_lookahead = prev_neg;
+                        return Some(end);
+                    }
+                    self.events.truncate(saved_events);
+                    if cursor >= self.input.len() {
+                        self.in_negative_lookahead = prev_neg;
+                        self.record_failure(pos);
+                        return None;
+                    }
+                    cursor += 1;
+                }
+            }
+            Combinator::RepeatUntil { node, until } => {
+                let mut cursor = pos;
+                loop {
+                    let saved_until = self.events.len();
+                    let prev_neg = self.in_negative_lookahead;
+                    self.in_negative_lookahead = true;
+                    let stop = self.eval_node(until, cursor, false).is_some();
+                    self.in_negative_lookahead = prev_neg;
+                    self.events.truncate(saved_until);
+                    if stop {
+                        break;
+                    }
+
+                    let saved_iter = self.events.len();
+                    match self.eval_node(node, cursor, emit) {
+                        Some(next) if next > cursor => cursor = next,
+                        _ => {
+                            self.events.truncate(saved_iter);
+                            break;
+                        }
+                    }
+                }
+                Some(cursor)
+            }
+            Combinator::Recognize(inner) => {
+                let end = self.eval_node(inner, pos, false)?;
+                if emit {
+                    self.events.push(Event::Token {
+                        span: Span::new(pos, end),
+                    });
+                }
+                Some(end)
+            }
+            Combinator::Label { node, label } => match self.eval_node(node, pos, emit) {
+                Some(end) => Some(end),
+                None => {
+                    self.record_labeled_failure(pos, label);
+                    None
+                }
+            },
         }
     }
 
@@ -358,6 +445,19 @@ impl<'a, N: Display + Hash + Eq + Clone> Runner<'a, N> {
                     .first()
                     .filter(|b| bytes.contains(b))
                     .map(|_| pos + 1),
+                BytePattern::Class(class) => rest
+                    .first()
+                    .filter(|&&b| class.matches(b))
+                    .map(|_| pos + 1),
+                BytePattern::Take(count) => (rest.len() >= *count).then_some(pos + *count),
+                BytePattern::Run { class, min, max } => {
+                    let limit = max.map_or(rest.len(), |m| m.min(rest.len()));
+                    let mut count = 0;
+                    while count < limit && class.matches(rest[count]) {
+                        count += 1;
+                    }
+                    (count >= *min).then_some(pos + count)
+                }
             },
             Atom::Unicode(pat) => match pat {
                 UnicodePattern::Any => decode_utf8_char(rest).map(|(_, len)| pos + len),
@@ -373,6 +473,24 @@ impl<'a, N: Display + Hash + Eq + Clone> Runner<'a, N> {
                 UnicodePattern::OneOf(chars) => decode_utf8_char(rest)
                     .filter(|(c, _)| chars.contains(c))
                     .map(|(_, len)| pos + len),
+                UnicodePattern::Class(class) => decode_utf8_char(rest)
+                    .filter(|&(c, _)| class.matches(c))
+                    .map(|(_, len)| pos + len),
+                UnicodePattern::Run { class, min, max } => {
+                    let mut offset = 0;
+                    let mut count = 0;
+                    while max.is_none_or(|m| count < m) {
+                        let Some((ch, width)) = decode_utf8_char(&rest[offset..]) else {
+                            break;
+                        };
+                        if !class.matches(ch) {
+                            break;
+                        }
+                        offset += width;
+                        count += 1;
+                    }
+                    (count >= *min).then_some(pos + offset)
+                }
             },
         }
     }
@@ -483,6 +601,12 @@ mod tests {
             .run(b"hi!")
             .collect::<Result<Vec<_>, _>>()
             .unwrap_err();
-        assert_eq!(err, ParseError { location: 2 });
+        assert_eq!(
+            err,
+            ParseError {
+                location: 2,
+                expected: Vec::new(),
+            }
+        );
     }
 }

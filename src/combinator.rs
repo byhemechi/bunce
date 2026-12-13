@@ -1,7 +1,7 @@
 use std::fmt::{self, Display};
 use std::hash::Hash;
 
-use crate::atom::{Atom, BytePattern, UnicodePattern};
+use crate::atom::{Atom, ByteClass, BytePattern, UnicodeClass, UnicodePattern};
 
 /// A combinator expression parameterized over rule names `N`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -34,6 +34,20 @@ pub enum Combinator<N: Display + Hash> {
     And(Box<Node<N>>),
     /// Negative lookahead: succeeds if the inner node does not match, without consuming input.
     Not(Box<Node<N>>),
+    /// Scans forward byte-by-byte, discarding unmatched input until the target node matches.
+    Eventually(Box<Node<N>>),
+    /// Repeats `node` zero or more times until `until` matches (without consuming `until`).
+    RepeatUntil {
+        node: Box<Node<N>>,
+        until: Box<Node<N>>,
+    },
+    /// Runs the inner node while suppressing inner events, emitting a single token for the matched span.
+    Recognize(Box<Node<N>>),
+    /// Attaches a human-readable expected label reported if the inner node fails.
+    Label {
+        node: Box<Node<N>>,
+        label: String,
+    },
 }
 
 impl<N: Display + Hash> Display for Combinator<N> {
@@ -72,6 +86,12 @@ impl<N: Display + Hash> Display for Combinator<N> {
             },
             Combinator::And(node) => write!(f, "&{node}"),
             Combinator::Not(node) => write!(f, "!{node}"),
+            Combinator::Eventually(node) => write!(f, "eventually({node})"),
+            Combinator::RepeatUntil { node, until } => {
+                write!(f, "repeat_until({node}, {until})")
+            }
+            Combinator::Recognize(node) => write!(f, "@{node}"),
+            Combinator::Label { node, label } => write!(f, "({node} : {label:?})"),
         }
     }
 }
@@ -131,9 +151,36 @@ impl<N: Display + Hash> Node<N> {
         Self::exported(Combinator::Atom(Atom::RawBytes(pattern)))
     }
 
+    /// Creates an exported single-byte [`ByteClass`] node.
+    pub fn byte_class(class: ByteClass) -> Self {
+        Self::raw_bytes(BytePattern::Class(class))
+    }
+
+    /// Creates an exported fixed-length raw-byte slice node matching `count` arbitrary bytes.
+    pub fn take_bytes(count: usize) -> Self {
+        Self::raw_bytes(BytePattern::Take(count))
+    }
+
+    /// Creates an exported raw-byte run node matching between `min` and optional `max` bytes
+    /// belonging to `class` as a single token.
+    pub fn byte_run(class: ByteClass, min: usize, max: Option<usize>) -> Self {
+        Self::raw_bytes(BytePattern::Run { class, min, max })
+    }
+
     /// Creates an exported Unicode terminal node.
     pub fn unicode(pattern: UnicodePattern) -> Self {
         Self::exported(Combinator::Atom(Atom::Unicode(pattern)))
+    }
+
+    /// Creates an exported single-character [`UnicodeClass`] node.
+    pub fn utf8_class(class: UnicodeClass) -> Self {
+        Self::unicode(UnicodePattern::Class(class))
+    }
+
+    /// Creates an exported UTF-8 string run node matching between `min` and optional `max`
+    /// Unicode scalar values belonging to `class` as a single token.
+    pub fn utf8_string(class: UnicodeClass, min: usize, max: Option<usize>) -> Self {
+        Self::unicode(UnicodePattern::Run { class, min, max })
     }
 
     /// Creates an exported rule-reference node.
@@ -183,6 +230,32 @@ impl<N: Display + Hash> Node<N> {
     /// Creates a silent negative lookahead (`!`) node.
     pub fn not(node: Node<N>) -> Self {
         Self::silent(Combinator::Not(Box::new(node)))
+    }
+
+    /// Creates an exported `Eventually` node that skips unmatched bytes until `target` matches.
+    pub fn eventually(target: Node<N>) -> Self {
+        Self::exported(Combinator::Eventually(Box::new(target)))
+    }
+
+    /// Creates an exported `RepeatUntil` node that repeats `node` until `until` matches.
+    pub fn repeat_until(node: Node<N>, until: Node<N>) -> Self {
+        Self::exported(Combinator::RepeatUntil {
+            node: Box::new(node),
+            until: Box::new(until),
+        })
+    }
+
+    /// Creates an exported `Recognize` node that emits a single token for the matched span.
+    pub fn recognize(node: Node<N>) -> Self {
+        Self::exported(Combinator::Recognize(Box::new(node)))
+    }
+
+    /// Creates an exported `Label` node attaching an expected error description.
+    pub fn label(node: Node<N>, label: impl Into<String>) -> Self {
+        Self::exported(Combinator::Label {
+            node: Box::new(node),
+            label: label.into(),
+        })
     }
 }
 

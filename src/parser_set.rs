@@ -173,10 +173,56 @@ impl<N: Display + Hash + Eq + Clone> ParserSet<N> {
                     rule: rule_name.clone(),
                 });
             }
+            Combinator::Atom(Atom::RawBytes(BytePattern::Class(class))) => {
+                if class.has_empty_range() {
+                    errors.push(ValidationError::EmptyRange {
+                        rule: rule_name.clone(),
+                    });
+                }
+            }
+            Combinator::Atom(Atom::RawBytes(BytePattern::Run { class, min, max })) => {
+                if class.has_empty_range() {
+                    errors.push(ValidationError::EmptyRange {
+                        rule: rule_name.clone(),
+                    });
+                }
+                if let Some(max) = max
+                    && min > max
+                {
+                    errors.push(ValidationError::InvalidRepeatBounds {
+                        rule: rule_name.clone(),
+                        min: *min,
+                        max: *max,
+                    });
+                }
+            }
             Combinator::Atom(Atom::Unicode(UnicodePattern::Range(r))) if r.is_empty() => {
                 errors.push(ValidationError::EmptyRange {
                     rule: rule_name.clone(),
                 });
+            }
+            Combinator::Atom(Atom::Unicode(UnicodePattern::Class(class))) => {
+                if class.has_empty_range() {
+                    errors.push(ValidationError::EmptyRange {
+                        rule: rule_name.clone(),
+                    });
+                }
+            }
+            Combinator::Atom(Atom::Unicode(UnicodePattern::Run { class, min, max })) => {
+                if class.has_empty_range() {
+                    errors.push(ValidationError::EmptyRange {
+                        rule: rule_name.clone(),
+                    });
+                }
+                if let Some(max) = max
+                    && min > max
+                {
+                    errors.push(ValidationError::InvalidRepeatBounds {
+                        rule: rule_name.clone(),
+                        min: *min,
+                        max: *max,
+                    });
+                }
             }
             Combinator::Atom(_) => {}
             Combinator::RuleRef(target) => {
@@ -196,8 +242,15 @@ impl<N: Display + Hash + Eq + Clone> ParserSet<N> {
             | Combinator::ZeroOrMore(inner)
             | Combinator::OneOrMore(inner)
             | Combinator::And(inner)
-            | Combinator::Not(inner) => {
+            | Combinator::Not(inner)
+            | Combinator::Eventually(inner)
+            | Combinator::Recognize(inner)
+            | Combinator::Label { node: inner, .. } => {
                 self.validate_node(rule_name, inner, errors);
+            }
+            Combinator::RepeatUntil { node, until } => {
+                self.validate_node(rule_name, node, errors);
+                self.validate_node(rule_name, until, errors);
             }
             Combinator::Repeat {
                 node: inner,
