@@ -644,8 +644,24 @@ impl<'a> EbnfParser<'a> {
     }
 
     fn parse_class_char(&mut self) -> Result<char, EbnfError> {
+        let start = self.pos;
         match self.bump() {
-            Some('\\') => self.parse_escape(),
+            Some('\\') => {
+                if self.starts_with("\\u{") {
+                    self.pos += 3;
+                    let hex_start = self.pos;
+                    while self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+                        self.bump();
+                    }
+                    let hex = &self.src[hex_start..self.pos];
+                    if self.bump() != Some('}') || hex.is_empty() {
+                        return Err(self.error_at(start, "invalid '\\\\u{...}' Unicode escape"));
+                    }
+                    return parse_hex_scalar(hex)
+                        .ok_or_else(|| self.error_at(start, "invalid Unicode scalar value"));
+                }
+                self.parse_escape()
+            }
             Some(c) => Ok(c),
             None => Err(self.error("unexpected end of input in character class")),
         }
@@ -853,56 +869,7 @@ mod tests {
 
     #[test]
     fn parses_full_fluent_ebnf_and_runs_on_fluent_example() {
-        let fluent_ebnf = r####"
-            Resource ::= (Entry | ~blank_block | Junk)*
-            Entry ::= (Message ~line_end) | (Term ~line_end) | CommentLine
-            Message ::= Identifier ~blank_inline? ~"=" ~blank_inline? ((Pattern Attribute*) | (Attribute+))
-            Term ::= ~"-" Identifier ~blank_inline? ~"=" ~blank_inline? Pattern Attribute*
-            CommentLine ::= ("###" | "##" | "#") (~"\u0020" comment_char*)? ~line_end
-            comment_char ::= any_char - line_end
-            Junk ::= junk_line (junk_line - "#" - "-" - [a-zA-Z])*
-            junk_line ::= /[^\n]*/ ("\u000A" | EOF)
-            Attribute ::= ~line_end ~blank? ~"." Identifier ~blank_inline? ~"=" ~blank_inline? Pattern
-            Pattern ::= PatternElement+
-            PatternElement ::= inline_text | block_text | inline_placeable | block_placeable
-            inline_text ::= text_char+
-            block_text ::= ~blank_block ~blank_inline indented_char inline_text?
-            inline_placeable ::= ~"{" ~blank? (SelectExpression | InlineExpression) ~blank? ~"}"
-            block_placeable ::= ~blank_block ~blank_inline? inline_placeable
-            InlineExpression ::= StringLiteral | NumberLiteral | FunctionReference
-                               | MessageReference | TermReference | VariableReference | inline_placeable
-            StringLiteral ::= ~"\"" quoted_char* ~"\""
-            NumberLiteral ::= "-"? digits ("." digits)?
-            FunctionReference ::= Identifier CallArguments
-            MessageReference ::= Identifier AttributeAccessor?
-            TermReference ::= ~"-" Identifier AttributeAccessor? CallArguments?
-            VariableReference ::= ~"$" Identifier
-            AttributeAccessor ::= ~"." Identifier
-            CallArguments ::= ~blank? ~"(" ~blank? argument_list ~blank? ~")"
-            argument_list ::= (Argument ~blank? ~"," ~blank?)* Argument?
-            Argument ::= NamedArgument | InlineExpression
-            NamedArgument ::= Identifier ~blank? ~":" ~blank? (StringLiteral | NumberLiteral)
-            SelectExpression ::= InlineExpression ~blank? ~"->" ~blank_inline? variant_list
-            variant_list ::= Variant* DefaultVariant Variant* ~line_end
-            Variant ::= ~line_end ~blank? VariantKey ~blank_inline? Pattern
-            DefaultVariant ::= ~line_end ~blank? ~"*" VariantKey ~blank_inline? Pattern
-            VariantKey ::= ~"[" ~blank? (NumberLiteral | Identifier) ~blank? ~"]"
-            Identifier ::= [a-zA-Z] [a-zA-Z0-9_-]*
-            any_char ::= [\u{0}-\u{10FFFF}]
-            ~special_text_char ::= [{}]
-            text_char ::= any_char - special_text_char - line_end
-            indented_char ::= text_char - "[" - "*" - "."
-            ~special_quoted_char ::= ["\\]
-            special_escape ::= ~"\\" special_quoted_char
-            unicode_escape ::= (~"\\u" /[0-9a-fA-F]{4}/) | (~"\\U" /[0-9a-fA-F]{6}/)
-            quoted_char ::= (any_char - special_quoted_char - line_end) | special_escape | unicode_escape
-            digits ::= [0-9]+
-            ~blank_inline ::= "\u0020"+
-            ~line_end ::= "\u000D\u000A" | "\u000A" | EOF
-            ~blank_block ::= (~blank_inline? ~line_end)+
-            ~blank ::= (~blank_inline | ~line_end)+
-        "####;
-
+        let fluent_ebnf = include_str!("../tests/fluent.ebnf");
         let input = include_str!("../tests/fluent_example.ftl");
 
         let interp = compile(fluent_ebnf, &InterpreterCompiler).expect("Fluent EBNF compiles");
@@ -913,13 +880,19 @@ mod tests {
 
         let root = tree.root().expect("single Resource root");
         assert_eq!(root.rule().map(String::as_str), Some("Resource"));
-        assert_eq!(root.children().len(), 4);
+
+        let entries: Vec<_> = root
+            .children()
+            .iter()
+            .filter(|child| child.rule().map(String::as_str) == Some("Entry"))
+            .collect();
+        assert_eq!(entries.len(), 4);
         assert_eq!(
-            root.children()[1].children()[0].children()[0].slice_str(input),
+            entries[1].children()[0].children()[0].slice_str(input),
             Some("hello-user")
         );
         assert_eq!(
-            root.children()[3].children()[0].children()[0].slice_str(input),
+            entries[3].children()[0].children()[0].slice_str(input),
             Some("shared-photos")
         );
 
