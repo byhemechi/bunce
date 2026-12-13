@@ -2,6 +2,8 @@ use std::fmt::{self, Display};
 use std::hash::Hash;
 use std::ops::Range;
 
+use crate::tree::{Tree, TreeError};
+
 /// A byte offset into the input stream.
 pub type Location = usize;
 
@@ -114,6 +116,15 @@ pub trait ProgramOutput<N: Display + Hash>:
 {
     /// Error type yielded if parsing or streaming fails.
     type Error;
+
+    /// Consumes this event stream and materializes it into a [`Tree`].
+    fn into_tree(self) -> Result<Tree<N>, TreeError<N, Self::Error>>
+    where
+        Self: Sized,
+        N: Eq,
+    {
+        Tree::from_output(self)
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,9 @@
 use std::fmt::{self, Display};
 
-use bunce::{Atom, Combinator, Event, Interpreter, Node, ParserSet, Program, Span, UnicodePattern};
+use bunce::{
+    Atom, Combinator, Event, Interpreter, Node, ParserSet, Program, ProgramOutput, Span, Tree,
+    UnicodePattern,
+};
 
 /// All 46 rules defined in `fluent.ebnf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -793,5 +796,60 @@ fn interpreter_parses_fluent_example_file() {
             "$photoCount",
             "$userGender",
         ]
+    );
+}
+
+#[test]
+fn tree_materializes_fluent_example_hierarchy() {
+    let input = include_str!("fluent_example.ftl");
+    let program: Interpreter<FluentRule> = build_fluent_parser_set()
+        .into_program()
+        .expect("Fluent grammar should compile");
+
+    let tree: Tree<FluentRule> = program
+        .run(input.as_bytes())
+        .into_tree()
+        .expect("fluent_example.ftl should build a valid tree");
+
+    let root = tree.root().expect("single Resource root");
+    assert_eq!(root.rule(), Some(&FluentRule::Resource));
+    assert_eq!(root.span(), Span::new(0, input.len()));
+
+    // Top-level Resource contains 4 Entry nodes (2 comments, 2 messages); BlankBlock is silent.
+    assert_eq!(root.children().len(), 4);
+    assert!(
+        root.children()
+            .iter()
+            .all(|child| child.rule() == Some(&FluentRule::Entry))
+    );
+
+    let entry_kinds: Vec<_> = root
+        .children()
+        .iter()
+        .map(|entry| entry.children()[0].rule().copied().unwrap())
+        .collect();
+    assert_eq!(
+        entry_kinds,
+        vec![
+            FluentRule::CommentLine,
+            FluentRule::Message,
+            FluentRule::CommentLine,
+            FluentRule::Message,
+        ]
+    );
+
+    // Check message identifiers directly from the materialized tree.
+    let first_msg = &root.children()[1].children()[0];
+    assert_eq!(first_msg.children()[0].rule(), Some(&FluentRule::Identifier));
+    assert_eq!(first_msg.children()[0].slice_str(input), Some("hello-user"));
+
+    let second_msg = &root.children()[3].children()[0];
+    assert_eq!(
+        second_msg.children()[0].rule(),
+        Some(&FluentRule::Identifier)
+    );
+    assert_eq!(
+        second_msg.children()[0].slice_str(input),
+        Some("shared-photos")
     );
 }
