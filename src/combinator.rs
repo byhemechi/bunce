@@ -1,11 +1,13 @@
-use std::fmt::{self, Display};
-use std::hash::Hash;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::{self, Display};
 
 use crate::atom::{Atom, ByteClass, BytePattern, UnicodeClass, UnicodePattern};
 
 /// A combinator expression parameterized over rule names `N`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Combinator<N: Display + Hash> {
+pub enum Combinator<N> {
     /// Always succeeds without consuming input.
     Empty,
     /// Matches the end of input.
@@ -50,7 +52,7 @@ pub enum Combinator<N: Display + Hash> {
     },
 }
 
-impl<N: Display + Hash> Display for Combinator<N> {
+impl<N: Display> Display for Combinator<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Combinator::Empty => write!(f, "ε"),
@@ -101,14 +103,14 @@ impl<N: Display + Hash> Display for Combinator<N> {
 /// The `exported` flag controls whether the matched content of this node is
 /// included in the parser's output.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Node<N: Display + Hash> {
+pub struct Node<N> {
     /// The combinator expression represented by this node.
     pub kind: Combinator<N>,
     /// Whether the matched content of this node is included in output.
     pub exported: bool,
 }
 
-impl<N: Display + Hash> Node<N> {
+impl<N> Node<N> {
     /// Creates a new node with an explicit `exported` flag.
     pub fn new(kind: Combinator<N>, exported: bool) -> Self {
         Self { kind, exported }
@@ -259,7 +261,7 @@ impl<N: Display + Hash> Node<N> {
     }
 }
 
-impl<N: Display + Hash> Display for Node<N> {
+impl<N: Display> Display for Node<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.exported {
             write!(f, "{}", self.kind)
@@ -272,6 +274,7 @@ impl<N: Display + Hash> Display for Node<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::ToString;
 
     #[test]
     fn display_shows_exported_and_silent_nodes() {

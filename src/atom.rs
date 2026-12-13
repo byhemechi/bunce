@@ -1,5 +1,7 @@
-use std::fmt::{self, Display};
-use std::ops::RangeInclusive;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::{self, Display};
+use core::ops::RangeInclusive;
 
 /// A single inclusion or exclusion matcher within a [`ByteClass`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

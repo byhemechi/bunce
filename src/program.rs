@@ -1,6 +1,3 @@
-use std::fmt::Display;
-use std::hash::Hash;
-
 use crate::output::ProgramOutput;
 
 /// An executable backend program that runs over a byte slice to produce a stream
@@ -8,7 +5,7 @@ use crate::output::ProgramOutput;
 ///
 /// Programs are constructed from a [`ParserSet`](crate::ParserSet) via a
 /// [`Compiler`](crate::Compiler).
-pub trait Program<N: Display + Hash> {
+pub trait Program<N> {
     /// Stream of span and enter/exit events returned by [`Program::run`].
     type Output<'a>: ProgramOutput<N>
     where
@@ -23,13 +20,14 @@ pub trait Program<N: Display + Hash> {
 mod tests {
     use super::*;
     use crate::output::{Event, Span};
-    use std::vec::IntoIter;
+    use alloc::vec;
+    use alloc::vec::{IntoIter, Vec};
 
-    struct MockOutput<N: Display + Hash> {
+    struct MockOutput<N> {
         events: IntoIter<Result<Event<N>, &'static str>>,
     }
 
-    impl<N: Display + Hash> Iterator for MockOutput<N> {
+    impl<N> Iterator for MockOutput<N> {
         type Item = Result<Event<N>, &'static str>;
 
         fn next(&mut self) -> Option<Self::Item> {
@@ -37,15 +35,15 @@ mod tests {
         }
     }
 
-    impl<N: Display + Hash> ProgramOutput<N> for MockOutput<N> {
+    impl<N> ProgramOutput<N> for MockOutput<N> {
         type Error = &'static str;
     }
 
-    struct MockProgram<N: Display + Hash> {
+    struct MockProgram<N> {
         entry: N,
     }
 
-    impl<N: Display + Hash + Clone> Program<N> for MockProgram<N> {
+    impl<N: Clone> Program<N> for MockProgram<N> {
         type Output<'a>
             = MockOutput<N>
         where

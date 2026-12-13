@@ -1,11 +1,8 @@
-use std::fmt::Display;
-use std::hash::Hash;
-
 use crate::parser_set::ParserSet;
 use crate::program::Program;
 
 /// A backend compiler that lowers a [`ParserSet`] into an executable [`Program`].
-pub trait Compiler<N: Display + Hash> {
+pub trait Compiler<N> {
     /// Executable program type produced by this compiler.
     type Program: Program<N>;
 
@@ -23,13 +20,14 @@ mod tests {
     use crate::combinator::Node;
     use crate::output::{Event, ProgramOutput, Span};
     use crate::parser_set::ValidationError;
-    use std::vec::IntoIter;
+    use alloc::vec;
+    use alloc::vec::{IntoIter, Vec};
 
-    struct MockOutput<N: Display + Hash> {
+    struct MockOutput<N> {
         events: IntoIter<Result<Event<N>, &'static str>>,
     }
 
-    impl<N: Display + Hash> Iterator for MockOutput<N> {
+    impl<N> Iterator for MockOutput<N> {
         type Item = Result<Event<N>, &'static str>;
 
         fn next(&mut self) -> Option<Self::Item> {
@@ -37,16 +35,16 @@ mod tests {
         }
     }
 
-    impl<N: Display + Hash> ProgramOutput<N> for MockOutput<N> {
+    impl<N> ProgramOutput<N> for MockOutput<N> {
         type Error = &'static str;
     }
 
-    struct MockProgram<N: Display + Hash> {
+    struct MockProgram<N> {
         entry: Option<N>,
         rule_count: usize,
     }
 
-    impl<N: Display + Hash + Clone> Program<N> for MockProgram<N> {
+    impl<N: Clone> Program<N> for MockProgram<N> {
         type Output<'a>
             = MockOutput<N>
         where
@@ -74,7 +72,7 @@ mod tests {
 
     struct MockCompiler;
 
-    impl<N: Display + Hash + Eq + Clone> Compiler<N> for MockCompiler {
+    impl<N: PartialEq + Clone> Compiler<N> for MockCompiler {
         type Program = MockProgram<N>;
         type Error = Vec<ValidationError<N>>;
 

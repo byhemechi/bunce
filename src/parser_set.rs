@@ -1,6 +1,5 @@
-use std::collections::HashMap;
-use std::fmt::{self, Display};
-use std::hash::Hash;
+use alloc::vec::Vec;
+use core::fmt::{self, Display};
 
 use crate::atom::{Atom, BytePattern, UnicodePattern};
 use crate::combinator::{Combinator, Node};
@@ -8,7 +7,7 @@ use crate::compiler::Compiler;
 
 /// Validation errors returned by [`ParserSet::validate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ValidationError<N: Display + Hash> {
+pub enum ValidationError<N> {
     /// The configured entry rule does not exist in the set.
     MissingEntry(N),
     /// A rule references another rule that is not defined in the set.
@@ -19,7 +18,7 @@ pub enum ValidationError<N: Display + Hash> {
     EmptyRange { rule: N },
 }
 
-impl<N: Display + Hash> Display for ValidationError<N> {
+impl<N: Display> Display for ValidationError<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ValidationError::MissingEntry(name) => {
@@ -41,37 +40,42 @@ impl<N: Display + Hash> Display for ValidationError<N> {
     }
 }
 
-impl<N: Display + Hash + fmt::Debug> std::error::Error for ValidationError<N> {}
+impl<N: Display + fmt::Debug> core::error::Error for ValidationError<N> {}
 
 /// A set of named parser-combinator rules.
 ///
-/// Rule names `N` are generic and require [`Display`] and [`Hash`] (with [`Eq`]
-/// required for lookup and mutation operations).
+/// Rule names `N` are generic; lookup, mutation, and validation require
+/// [`PartialEq`] (plus [`Clone`] for validation).
 #[derive(Debug, Clone)]
-pub struct ParserSet<N: Display + Hash> {
-    rules: HashMap<N, Node<N>>,
+pub struct ParserSet<N> {
+    rules: Vec<(N, Node<N>)>,
     entry: Option<N>,
 }
 
-impl<N: Display + Hash + Eq> PartialEq for ParserSet<N> {
+impl<N: PartialEq> PartialEq for ParserSet<N> {
     fn eq(&self, other: &Self) -> bool {
-        self.entry == other.entry && self.rules == other.rules
+        self.entry == other.entry
+            && self.rules.len() == other.rules.len()
+            && self
+                .rules
+                .iter()
+                .all(|(name, node)| other.get_rule(name) == Some(node))
     }
 }
 
-impl<N: Display + Hash + Eq> Eq for ParserSet<N> {}
+impl<N: Eq> Eq for ParserSet<N> {}
 
-impl<N: Display + Hash> Default for ParserSet<N> {
+impl<N> Default for ParserSet<N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<N: Display + Hash> ParserSet<N> {
+impl<N> ParserSet<N> {
     /// Creates an empty parser-combinator set.
     pub fn new() -> Self {
         Self {
-            rules: HashMap::new(),
+            rules: Vec::new(),
             entry: None,
         }
     }
@@ -79,7 +83,7 @@ impl<N: Display + Hash> ParserSet<N> {
     /// Creates an empty parser-combinator set with a designated entry rule name.
     pub fn with_entry(entry: N) -> Self {
         Self {
-            rules: HashMap::new(),
+            rules: Vec::new(),
             entry: Some(entry),
         }
     }
@@ -106,7 +110,7 @@ impl<N: Display + Hash> ParserSet<N> {
 
     /// Iterates over all `(name, node)` pairs in the set.
     pub fn rules(&self) -> impl Iterator<Item = (&N, &Node<N>)> {
-        self.rules.iter()
+        self.rules.iter().map(|(name, node)| (name, node))
     }
 
     /// Consumes this parser set and compiles it using the given [`Compiler`].
@@ -115,41 +119,50 @@ impl<N: Display + Hash> ParserSet<N> {
     }
 }
 
-impl<N: Display + Hash + Eq> ParserSet<N> {
+impl<N: PartialEq> ParserSet<N> {
     /// Inserts or replaces a named rule, returning the previous node if one existed.
     pub fn add_rule(&mut self, name: N, node: Node<N>) -> Option<Node<N>> {
-        self.rules.insert(name, node)
+        if let Some((_, existing)) = self.rules.iter_mut().find(|(k, _)| k == &name) {
+            Some(core::mem::replace(existing, node))
+        } else {
+            self.rules.push((name, node));
+            None
+        }
     }
 
     /// Returns a reference to the node for `name`, if present.
     pub fn get_rule(&self, name: &N) -> Option<&Node<N>> {
-        self.rules.get(name)
+        self.rules.iter().find(|(k, _)| k == name).map(|(_, v)| v)
     }
 
     /// Returns a mutable reference to the node for `name`, if present.
     pub fn get_rule_mut(&mut self, name: &N) -> Option<&mut Node<N>> {
-        self.rules.get_mut(name)
+        self.rules
+            .iter_mut()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v)
     }
 
     /// Removes and returns the node for `name`, if present.
     pub fn remove_rule(&mut self, name: &N) -> Option<Node<N>> {
-        self.rules.remove(name)
+        let idx = self.rules.iter().position(|(k, _)| k == name)?;
+        Some(self.rules.remove(idx).1)
     }
 
     /// Returns `true` if a rule with `name` exists in the set.
     pub fn contains_rule(&self, name: &N) -> bool {
-        self.rules.contains_key(name)
+        self.rules.iter().any(|(k, _)| k == name)
     }
 }
 
-impl<N: Display + Hash + Eq + Clone> ParserSet<N> {
+impl<N: PartialEq + Clone> ParserSet<N> {
     /// Validates that the entry rule and all rule references exist, and that
     /// repetition bounds and ranges are well-formed.
     pub fn validate(&self) -> Result<(), Vec<ValidationError<N>>> {
         let mut errors = Vec::new();
 
         if let Some(entry) = &self.entry
-            && !self.rules.contains_key(entry)
+            && !self.contains_rule(entry)
         {
             errors.push(ValidationError::MissingEntry(entry.clone()));
         }
@@ -226,7 +239,7 @@ impl<N: Display + Hash + Eq + Clone> ParserSet<N> {
             }
             Combinator::Atom(_) => {}
             Combinator::RuleRef(target) => {
-                if !self.rules.contains_key(target) {
+                if !self.contains_rule(target) {
                     errors.push(ValidationError::UndefinedRule {
                         from: rule_name.clone(),
                         target: target.clone(),
@@ -272,7 +285,7 @@ impl<N: Display + Hash + Eq + Clone> ParserSet<N> {
     }
 }
 
-impl<N: Display + Hash> Display for ParserSet<N> {
+impl<N: Display> Display for ParserSet<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(entry) = &self.entry {
             writeln!(f, "entry: {entry}")?;
@@ -287,6 +300,7 @@ impl<N: Display + Hash> Display for ParserSet<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     enum CustomRule {

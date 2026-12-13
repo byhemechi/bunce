@@ -1,11 +1,11 @@
-use std::fmt::{self, Display};
-use std::hash::Hash;
+use alloc::vec::Vec;
+use core::fmt::{self, Display};
 
 use crate::output::{Event, Location, ProgramOutput, Span};
 
 /// Errors returned when building a [`Tree`] from a [`ProgramOutput`] stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TreeError<N: Display + Hash, E> {
+pub enum TreeError<N, E> {
     /// The underlying [`ProgramOutput`] stream yielded an error.
     Output(E),
     /// An [`Event::Exit`] was encountered with no matching open [`Event::Enter`].
@@ -16,7 +16,7 @@ pub enum TreeError<N: Display + Hash, E> {
     UnclosedRule { rule: N, location: Location },
 }
 
-impl<N: Display + Hash, E: Display> Display for TreeError<N, E> {
+impl<N: Display, E: Display> Display for TreeError<N, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TreeError::Output(err) => write!(f, "program output error: {err}"),
@@ -38,10 +38,10 @@ impl<N: Display + Hash, E: Display> Display for TreeError<N, E> {
     }
 }
 
-impl<N: Display + Hash + fmt::Debug, E: std::error::Error + 'static> std::error::Error
+impl<N: Display + fmt::Debug, E: core::error::Error + 'static> core::error::Error
     for TreeError<N, E>
 {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             TreeError::Output(err) => Some(err),
             _ => None,
@@ -51,7 +51,7 @@ impl<N: Display + Hash + fmt::Debug, E: std::error::Error + 'static> std::error:
 
 /// A node in a parse [`Tree`] constructed from [`ProgramOutput`] events.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum TreeNode<N: Display + Hash> {
+pub enum TreeNode<N> {
     /// A matched named rule with its byte span and child nodes.
     Rule {
         rule: N,
@@ -62,7 +62,7 @@ pub enum TreeNode<N: Display + Hash> {
     Token { span: Span },
 }
 
-impl<N: Display + Hash> TreeNode<N> {
+impl<N> TreeNode<N> {
     /// Returns the byte span covered by this node.
     pub fn span(&self) -> Span {
         match self {
@@ -107,7 +107,10 @@ impl<N: Display + Hash> TreeNode<N> {
         self.span().slice_str(input)
     }
 
-    fn fmt_indented(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+    fn fmt_indented(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result
+    where
+        N: Display,
+    {
         for _ in 0..depth {
             f.write_str("  ")?;
         }
@@ -128,7 +131,7 @@ impl<N: Display + Hash> TreeNode<N> {
     }
 }
 
-impl<N: Display + Hash> Display for TreeNode<N> {
+impl<N: Display> Display for TreeNode<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.fmt_indented(f, 0)
     }
@@ -136,11 +139,11 @@ impl<N: Display + Hash> Display for TreeNode<N> {
 
 /// A parse tree materialized from a [`ProgramOutput`] event stream.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Tree<N: Display + Hash> {
+pub struct Tree<N> {
     roots: Vec<TreeNode<N>>,
 }
 
-impl<N: Display + Hash> Tree<N> {
+impl<N> Tree<N> {
     /// Returns all top-level nodes in the tree.
     pub fn roots(&self) -> &[TreeNode<N>] {
         &self.roots
@@ -166,12 +169,12 @@ impl<N: Display + Hash> Tree<N> {
     }
 }
 
-impl<N: Display + Hash + Eq> Tree<N> {
+impl<N: PartialEq> Tree<N> {
     /// Consumes a [`ProgramOutput`] stream and materializes it into a [`Tree`].
     pub fn from_output<O: ProgramOutput<N>>(
         output: O,
     ) -> Result<Self, TreeError<N, O::Error>> {
-        struct OpenRule<N: Display + Hash> {
+        struct OpenRule<N> {
             rule: N,
             location: Location,
             children: Vec<TreeNode<N>>,
@@ -234,7 +237,7 @@ impl<N: Display + Hash + Eq> Tree<N> {
     }
 }
 
-impl<N: Display + Hash> Display for Tree<N> {
+impl<N: Display> Display for Tree<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for root in &self.roots {
             root.fmt_indented(f, 0)?;
@@ -251,13 +254,14 @@ mod tests {
     use crate::interpreter::InterpreterCompiler;
     use crate::parser_set::ParserSet;
     use crate::program::Program;
-    use std::vec::IntoIter;
+    use alloc::vec;
+    use alloc::vec::IntoIter;
 
-    struct VecOutput<N: Display + Hash> {
+    struct VecOutput<N> {
         events: IntoIter<Result<Event<N>, &'static str>>,
     }
 
-    impl<N: Display + Hash> Iterator for VecOutput<N> {
+    impl<N> Iterator for VecOutput<N> {
         type Item = Result<Event<N>, &'static str>;
 
         fn next(&mut self) -> Option<Self::Item> {
@@ -265,7 +269,7 @@ mod tests {
         }
     }
 
-    impl<N: Display + Hash> ProgramOutput<N> for VecOutput<N> {
+    impl<N> ProgramOutput<N> for VecOutput<N> {
         type Error = &'static str;
     }
 

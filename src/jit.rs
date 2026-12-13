@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display};
-use std::hash::Hash;
 use std::mem::offset_of;
 
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -22,7 +21,7 @@ use crate::program::Program;
 
 /// Errors returned when JIT-compiling a [`ParserSet`] with Cranelift.
 #[derive(Debug)]
-pub enum JitError<N: Display + Hash> {
+pub enum JitError<N> {
     /// The [`ParserSet`] does not have an entry rule configured.
     NoEntry,
     /// The [`ParserSet`] failed grammar validation.
@@ -31,7 +30,7 @@ pub enum JitError<N: Display + Hash> {
     Cranelift(String),
 }
 
-impl<N: Display + Hash> Display for JitError<N> {
+impl<N: Display> Display for JitError<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             JitError::NoEntry => write!(f, "parser set has no entry rule configured"),
@@ -43,13 +42,13 @@ impl<N: Display + Hash> Display for JitError<N> {
     }
 }
 
-impl<N: Display + Hash + fmt::Debug> std::error::Error for JitError<N> {}
+impl<N: Display + fmt::Debug> core::error::Error for JitError<N> {}
 
 /// Pull-based streaming iterator of span and enter/exit [`Event`]s produced by [`JitProgram::run`].
 ///
 /// Committed top-level steps execute natively in Cranelift-compiled code and yield their
 /// events incrementally before subsequent steps are parsed.
-pub struct JitOutput<'a, N: Display + Hash> {
+pub struct JitOutput<'a, N> {
     program: &'a JitProgram<N>,
     input: &'a [u8],
     stack: Vec<JitFrame<'a>>,
@@ -62,7 +61,7 @@ pub struct JitOutput<'a, N: Display + Hash> {
     finished: bool,
 }
 
-impl<N: Display + Hash + fmt::Debug> fmt::Debug for JitOutput<'_, N> {
+impl<N> fmt::Debug for JitOutput<'_, N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JitOutput")
             .field("buffered_events", &(self.raw_events.len() - self.raw_idx))
@@ -158,7 +157,7 @@ enum StreamStep {
     },
 }
 
-impl<'a, N: Display + Hash + Clone> JitOutput<'a, N> {
+impl<'a, N: Clone> JitOutput<'a, N> {
     #[inline]
     fn call_jit(&mut self, fn_idx: usize, pos: usize, emit: bool, neg_depth: usize) -> isize {
         let mut ctx = JitContext {
@@ -550,7 +549,7 @@ impl<'a, N: Display + Hash + Clone> JitOutput<'a, N> {
     }
 }
 
-impl<N: Display + Hash + Clone> Iterator for JitOutput<'_, N> {
+impl<N: Clone> Iterator for JitOutput<'_, N> {
     type Item = Result<Event<N>, ParseError>;
 
     #[inline]
@@ -600,14 +599,14 @@ impl<N: Display + Hash + Clone> Iterator for JitOutput<'_, N> {
     }
 }
 
-impl<N: Display + Hash + Clone> ProgramOutput<N> for JitOutput<'_, N> {
+impl<N: Clone> ProgramOutput<N> for JitOutput<'_, N> {
     type Error = ParseError;
 }
 
 type EntryFn = unsafe extern "C" fn(*mut JitContext, usize, u8) -> isize;
 
 /// A Cranelift JIT-compiled backend implementing [`Program`].
-pub struct JitProgram<N: Display + Hash> {
+pub struct JitProgram<N> {
     _module: JITModule,
     _literals: Vec<Box<[u8]>>,
     rules: Vec<N>,
@@ -616,7 +615,7 @@ pub struct JitProgram<N: Display + Hash> {
     plan: StreamStep,
 }
 
-impl<N: Display + Hash + fmt::Debug> fmt::Debug for JitProgram<N> {
+impl<N> fmt::Debug for JitProgram<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JitProgram")
             .field("rule_count", &self.rules.len())
@@ -672,7 +671,7 @@ impl JitCompiler {
     }
 }
 
-impl<N: Display + Hash + Eq + Clone> Compiler<N> for JitCompiler {
+impl<N: PartialEq + Clone> Compiler<N> for JitCompiler {
     type Program = JitProgram<N>;
     type Error = JitError<N>;
 
@@ -683,7 +682,7 @@ impl<N: Display + Hash + Eq + Clone> Compiler<N> for JitCompiler {
     }
 }
 
-impl<N: Display + Hash + Eq + Clone> Program<N> for JitProgram<N> {
+impl<N: Clone> Program<N> for JitProgram<N> {
     type Output<'a>
         = JitOutput<'a, N>
     where
@@ -869,7 +868,7 @@ struct RuntimeFuncs {
     match_bytes: FuncId,
 }
 
-fn compile_parser<N: Display + Hash + Eq + Clone>(
+fn compile_parser<N: PartialEq + Clone>(
     parser: &ParserSet<N>,
     entry: &N,
     opt_level: OptLevel,
@@ -906,7 +905,6 @@ fn compile_parser<N: Display + Hash + Eq + Clone>(
 
     // Assign stable indices and Cranelift FuncIds to every rule.
     let mut rules: Vec<N> = Vec::with_capacity(parser.len());
-    let mut rule_ids: HashMap<N, usize> = HashMap::with_capacity(parser.len());
     let mut rule_funcs: Vec<FuncId> = Vec::with_capacity(parser.len());
 
     let mut rule_sig = module.make_signature();
@@ -921,7 +919,6 @@ fn compile_parser<N: Display + Hash + Eq + Clone>(
             .declare_function(&fn_name, Linkage::Local, &rule_sig)
             .map_err(|e| JitError::Cranelift(e.to_string()))?;
         rules.push(name.clone());
-        rule_ids.insert(name.clone(), idx);
         rule_funcs.push(func_id);
     }
 
@@ -931,11 +928,7 @@ fn compile_parser<N: Display + Hash + Eq + Clone>(
     let mut builder_ctx = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
 
-    for (idx, name) in rules.iter().enumerate() {
-        let node = parser
-            .get_rule(name)
-            .ok_or_else(|| JitError::Cranelift(format!("missing rule '{name}'")))?;
-
+    for (idx, (_, node)) in parser.rules().enumerate() {
         ctx.func = Function::with_name_signature(
             cranelift_codegen::ir::UserFuncName::user(0, idx as u32),
             rule_sig.clone(),
@@ -958,7 +951,7 @@ fn compile_parser<N: Display + Hash + Eq + Clone>(
                 ptr_ty,
                 ctx_val,
                 runtime,
-                rule_ids: &rule_ids,
+                rule_names: &rules,
                 rule_funcs: &rule_funcs,
                 literals: &mut literals,
                 labels: &mut labels,
@@ -987,7 +980,7 @@ fn compile_parser<N: Display + Hash + Eq + Clone>(
             ptr_ty,
             rule_sig: &rule_sig,
             runtime,
-            rule_ids: &rule_ids,
+            rule_names: &rules,
             rule_funcs: &rule_funcs,
             all_funcs: &mut all_funcs,
             literals: &mut literals,
@@ -1023,14 +1016,14 @@ fn compile_parser<N: Display + Hash + Eq + Clone>(
     })
 }
 
-struct PlanBuilder<'a, N: Display + Hash> {
+struct PlanBuilder<'a, N> {
     parser: &'a ParserSet<N>,
     module: &'a mut JITModule,
     target_config: cranelift_codegen::isa::TargetFrontendConfig,
     ptr_ty: types::Type,
     rule_sig: &'a cranelift_codegen::ir::Signature,
     runtime: RuntimeFuncs,
-    rule_ids: &'a HashMap<N, usize>,
+    rule_names: &'a [N],
     rule_funcs: &'a [FuncId],
     all_funcs: &'a mut Vec<FuncId>,
     literals: &'a mut Vec<Box<[u8]>>,
@@ -1041,7 +1034,14 @@ struct PlanBuilder<'a, N: Display + Hash> {
     visiting: HashSet<usize>,
 }
 
-impl<'a, N: Display + Hash + Eq> PlanBuilder<'a, N> {
+impl<'a, N: PartialEq> PlanBuilder<'a, N> {
+    fn rule_id(&self, name: &N) -> usize {
+        self.rule_names
+            .iter()
+            .position(|n| n == name)
+            .expect("validated rule exists")
+    }
+
     fn intern_label(&mut self, label: &str) -> usize {
         if let Some(&id) = self.label_ids.get(label) {
             return id;
@@ -1054,7 +1054,7 @@ impl<'a, N: Display + Hash + Eq> PlanBuilder<'a, N> {
 
     fn get_or_compile_node(&mut self, node: &Node<N>) -> Result<usize, JitError<N>> {
         if let Combinator::RuleRef(target) = &node.kind {
-            return Ok(self.rule_ids[target]);
+            return Ok(self.rule_id(target));
         }
         let chunk_idx = self.all_funcs.len();
         let fn_name = format!("bunce_chunk_{chunk_idx}");
@@ -1084,7 +1084,7 @@ impl<'a, N: Display + Hash + Eq> PlanBuilder<'a, N> {
                 ptr_ty: self.ptr_ty,
                 ctx_val,
                 runtime: self.runtime,
-                rule_ids: self.rule_ids,
+                rule_names: self.rule_names,
                 rule_funcs: self.rule_funcs,
                 literals: self.literals,
                 labels: self.labels,
@@ -1106,11 +1106,8 @@ impl<'a, N: Display + Hash + Eq> PlanBuilder<'a, N> {
     }
 
     fn build_entry(&mut self, entry: &N) -> Result<StreamStep, JitError<N>> {
-        let entry_id = self.rule_ids[entry];
-        let node = self
-            .parser
-            .get_rule(entry)
-            .ok_or_else(|| JitError::Cranelift(format!("missing rule '{entry}'")))?;
+        let entry_id = self.rule_id(entry);
+        let node = self.parser.get_rule(entry).expect("validated rule exists");
         if !node.exported {
             return Ok(StreamStep::Call {
                 fn_idx: entry_id,
@@ -1145,17 +1142,14 @@ impl<'a, N: Display + Hash + Eq> PlanBuilder<'a, N> {
     ) -> Result<StreamStep, JitError<N>> {
         match combinator {
             Combinator::RuleRef(target) => {
-                let target_id = self.rule_ids[target];
+                let target_id = self.rule_id(target);
                 if self.visiting.contains(&target_id) {
                     return Ok(StreamStep::Call {
                         fn_idx: target_id,
                         emit: true,
                     });
                 }
-                let target_node = self
-                    .parser
-                    .get_rule(target)
-                    .ok_or_else(|| JitError::Cranelift(format!("missing rule '{target}'")))?;
+                let target_node = self.parser.get_rule(target).expect("validated rule exists");
                 if !target_node.exported {
                     return Ok(StreamStep::Call {
                         fn_idx: target_id,
@@ -1245,7 +1239,7 @@ impl<'a, N: Display + Hash + Eq> PlanBuilder<'a, N> {
     }
 }
 
-fn declare_runtime<N: Display + Hash>(
+fn declare_runtime<N>(
     module: &mut JITModule,
     ptr_ty: types::Type,
 ) -> Result<RuntimeFuncs, JitError<N>> {
@@ -1281,13 +1275,13 @@ enum EmitMode {
     Dynamic(Value),
 }
 
-struct RuleCompiler<'a, 'b, N: Display + Hash> {
+struct RuleCompiler<'a, 'b, N> {
     module: &'a mut JITModule,
     builder: &'a mut FunctionBuilder<'b>,
     ptr_ty: types::Type,
     ctx_val: Value,
     runtime: RuntimeFuncs,
-    rule_ids: &'a HashMap<N, usize>,
+    rule_names: &'a [N],
     rule_funcs: &'a [FuncId],
     literals: &'a mut Vec<Box<[u8]>>,
     labels: &'a mut Vec<String>,
@@ -1295,7 +1289,13 @@ struct RuleCompiler<'a, 'b, N: Display + Hash> {
     func_refs: HashMap<FuncId, cranelift_codegen::ir::FuncRef>,
 }
 
-impl<'a, 'b, N: Display + Hash + Eq> RuleCompiler<'a, 'b, N> {
+impl<'a, 'b, N: PartialEq> RuleCompiler<'a, 'b, N> {
+    fn rule_id(&self, name: &N) -> usize {
+        self.rule_names
+            .iter()
+            .position(|n| n == name)
+            .expect("validated rule exists")
+    }
     fn func_ref(&mut self, id: FuncId) -> cranelift_codegen::ir::FuncRef {
         if let Some(&fref) = self.func_refs.get(&id) {
             return fref;
@@ -1637,7 +1637,7 @@ impl<'a, 'b, N: Display + Hash + Eq> RuleCompiler<'a, 'b, N> {
                 self.builder.block_params(merge)[0]
             }
             Combinator::RuleRef(target) => {
-                let target_id = self.rule_ids[target];
+                let target_id = self.rule_id(target);
                 let func_id = self.rule_funcs[target_id];
                 let fref = self.func_ref(func_id);
                 let emit_arg = match emit {

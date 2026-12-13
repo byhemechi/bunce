@@ -1,6 +1,5 @@
-use std::fmt::{self, Display};
-use std::hash::Hash;
-use std::ops::Range;
+use core::fmt::{self, Display};
+use core::ops::Range;
 
 use crate::tree::{Tree, TreeError};
 
@@ -72,7 +71,7 @@ impl Display for Span {
 
 /// An event emitted while streaming the output of a backend [`Program`](crate::Program).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Event<N: Display + Hash> {
+pub enum Event<N> {
     /// Entered a named rule at the given byte offset.
     Enter { rule: N, location: Location },
     /// Exited a named rule covering the given byte span.
@@ -81,7 +80,7 @@ pub enum Event<N: Display + Hash> {
     Token { span: Span },
 }
 
-impl<N: Display + Hash> Event<N> {
+impl<N> Event<N> {
     /// Returns the rule name associated with this event, if it is an `Enter` or `Exit`.
     pub fn rule(&self) -> Option<&N> {
         match self {
@@ -99,7 +98,7 @@ impl<N: Display + Hash> Event<N> {
     }
 }
 
-impl<N: Display + Hash> Display for Event<N> {
+impl<N: Display> Display for Event<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Event::Enter { rule, location } => write!(f, "enter {rule} @{location}"),
@@ -111,9 +110,7 @@ impl<N: Display + Hash> Display for Event<N> {
 
 /// A fallible iterator of span and rule enter/exit [`Event`]s produced by a backend
 /// [`Program`](crate::Program).
-pub trait ProgramOutput<N: Display + Hash>:
-    Iterator<Item = Result<Event<N>, Self::Error>>
-{
+pub trait ProgramOutput<N>: Iterator<Item = Result<Event<N>, Self::Error>> {
     /// Error type yielded if parsing or streaming fails.
     type Error;
 
@@ -121,7 +118,7 @@ pub trait ProgramOutput<N: Display + Hash>:
     fn into_tree(self) -> Result<Tree<N>, TreeError<N, Self::Error>>
     where
         Self: Sized,
-        N: Eq,
+        N: PartialEq,
     {
         Tree::from_output(self)
     }
@@ -130,13 +127,15 @@ pub trait ProgramOutput<N: Display + Hash>:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::vec::IntoIter;
+    use alloc::string::ToString;
+    use alloc::vec;
+    use alloc::vec::{IntoIter, Vec};
 
-    struct MockOutput<N: Display + Hash> {
+    struct MockOutput<N> {
         events: IntoIter<Result<Event<N>, &'static str>>,
     }
 
-    impl<N: Display + Hash> Iterator for MockOutput<N> {
+    impl<N> Iterator for MockOutput<N> {
         type Item = Result<Event<N>, &'static str>;
 
         fn next(&mut self) -> Option<Self::Item> {
@@ -144,13 +143,11 @@ mod tests {
         }
     }
 
-    impl<N: Display + Hash> ProgramOutput<N> for MockOutput<N> {
+    impl<N> ProgramOutput<N> for MockOutput<N> {
         type Error = &'static str;
     }
 
-    fn collect_events<N: Display + Hash, O: ProgramOutput<N>>(
-        output: O,
-    ) -> Result<Vec<Event<N>>, O::Error> {
+    fn collect_events<N, O: ProgramOutput<N>>(output: O) -> Result<Vec<Event<N>>, O::Error> {
         output.collect()
     }
 

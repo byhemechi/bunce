@@ -1,7 +1,12 @@
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt::{self, Display};
 #[cfg(feature = "cranelift")]
 use std::cell::OnceCell;
-use std::fmt::{self, Display};
-#[cfg(not(feature = "cranelift"))]
+#[cfg(all(feature = "std", not(feature = "cranelift")))]
 use std::sync::OnceLock;
 
 use crate::atom::{Atom, ByteClass, BytePattern, UnicodeClass, UnicodePattern, UnicodeRange};
@@ -35,7 +40,7 @@ impl Display for EbnfError {
     }
 }
 
-impl std::error::Error for EbnfError {}
+impl core::error::Error for EbnfError {}
 
 /// Error returned by [`compile`] and [`compile_with_entry`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,8 +60,8 @@ impl<E: Display> Display for EbnfCompileError<E> {
     }
 }
 
-impl<E: std::error::Error + 'static> std::error::Error for EbnfCompileError<E> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl<E: core::error::Error + 'static> core::error::Error for EbnfCompileError<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             EbnfCompileError::Parse(err) => Some(err),
             EbnfCompileError::Compile(err) => Some(err),
@@ -109,7 +114,7 @@ pub fn compile_with_entry<C: Compiler<String>>(
 // Self-hosted EBNF grammar built on bunce's own combinators
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EbnfRule {
     Grammar,
     RuleDef,
@@ -154,12 +159,6 @@ enum EbnfRule {
     Ident,
     EscapeSeq,
     Ws,
-}
-
-impl Display for EbnfRule {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
-    }
 }
 
 fn hex_byte_class() -> ByteClass {
@@ -627,7 +626,7 @@ fn parse_stream(input: &str) -> Result<ParserSet<String>, EbnfError> {
     })
 }
 
-#[cfg(not(feature = "cranelift"))]
+#[cfg(all(feature = "std", not(feature = "cranelift")))]
 fn parse_stream(input: &str) -> Result<ParserSet<String>, EbnfError> {
     static PROG: OnceLock<crate::interpreter::Interpreter<EbnfRule>> = OnceLock::new();
     let prog = PROG.get_or_init(|| {
@@ -635,6 +634,14 @@ fn parse_stream(input: &str) -> Result<ParserSet<String>, EbnfError> {
             .compile_with(&crate::interpreter::InterpreterCompiler)
             .expect("built-in EBNF grammar must compile")
     });
+    lower_event_stream(input, prog.run(input.as_bytes()))
+}
+
+#[cfg(not(feature = "std"))]
+fn parse_stream(input: &str) -> Result<ParserSet<String>, EbnfError> {
+    let prog = build_ebnf_parser_set()
+        .compile_with(&crate::interpreter::InterpreterCompiler)
+        .expect("built-in EBNF grammar must compile");
     lower_event_stream(input, prog.run(input.as_bytes()))
 }
 

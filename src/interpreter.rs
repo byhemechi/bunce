@@ -1,6 +1,9 @@
-use std::collections::{HashMap, VecDeque};
-use std::fmt::{self, Display};
-use std::hash::Hash;
+use alloc::borrow::ToOwned;
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::{self, Display};
 
 use crate::atom::{Atom, BytePattern, UnicodePattern};
 use crate::combinator::{Combinator, Node};
@@ -11,14 +14,14 @@ use crate::program::Program;
 
 /// Errors returned when constructing an [`Interpreter`] from a [`ParserSet`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CompileError<N: Display + Hash> {
+pub enum CompileError<N> {
     /// The [`ParserSet`] does not have an entry rule configured.
     NoEntry,
     /// The [`ParserSet`] failed grammar validation.
     Validation(Vec<ValidationError<N>>),
 }
 
-impl<N: Display + Hash> Display for CompileError<N> {
+impl<N: Display> Display for CompileError<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CompileError::NoEntry => write!(f, "parser set has no entry rule configured"),
@@ -33,7 +36,7 @@ impl<N: Display + Hash> Display for CompileError<N> {
     }
 }
 
-impl<N: Display + Hash + fmt::Debug> std::error::Error for CompileError<N> {}
+impl<N: Display + fmt::Debug> core::error::Error for CompileError<N> {}
 
 /// Runtime parse error yielded by [`InterpreterOutput`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,11 +62,11 @@ impl Display for ParseError {
     }
 }
 
-impl std::error::Error for ParseError {}
+impl core::error::Error for ParseError {}
 
 /// A backtracking PEG interpreter backend implementing [`Program`].
 #[derive(Debug, Clone)]
-pub struct Interpreter<N: Display + Hash> {
+pub struct Interpreter<N> {
     parser: ParserSet<N>,
     entry: N,
     entry_id: usize,
@@ -71,7 +74,7 @@ pub struct Interpreter<N: Display + Hash> {
     compiled_rules: Vec<Node<usize>>,
 }
 
-impl<N: Display + Hash> Interpreter<N> {
+impl<N> Interpreter<N> {
     /// Returns the underlying [`ParserSet`].
     pub fn parser(&self) -> &ParserSet<N> {
         &self.parser
@@ -94,47 +97,51 @@ impl InterpreterCompiler {
     }
 }
 
-fn lower_node<N: Display + Hash + Eq>(
-    node: &Node<N>,
-    rule_ids: &HashMap<N, usize>,
-) -> Node<usize> {
+fn lower_node<N: PartialEq>(node: &Node<N>, rule_names: &[N]) -> Node<usize> {
     let kind = match &node.kind {
         Combinator::Empty => Combinator::Empty,
         Combinator::Eof => Combinator::Eof,
         Combinator::Atom(atom) => Combinator::Atom(atom.clone()),
-        Combinator::RuleRef(name) => Combinator::RuleRef(rule_ids[name]),
+        Combinator::RuleRef(name) => Combinator::RuleRef(
+            rule_names
+                .iter()
+                .position(|n| n == name)
+                .expect("validated rule exists"),
+        ),
         Combinator::Sequence(children) => {
-            Combinator::Sequence(children.iter().map(|c| lower_node(c, rule_ids)).collect())
+            Combinator::Sequence(children.iter().map(|c| lower_node(c, rule_names)).collect())
         }
         Combinator::Choice(branches) => {
-            Combinator::Choice(branches.iter().map(|b| lower_node(b, rule_ids)).collect())
+            Combinator::Choice(branches.iter().map(|b| lower_node(b, rule_names)).collect())
         }
-        Combinator::Optional(inner) => Combinator::Optional(Box::new(lower_node(inner, rule_ids))),
+        Combinator::Optional(inner) => {
+            Combinator::Optional(Box::new(lower_node(inner, rule_names)))
+        }
         Combinator::ZeroOrMore(inner) => {
-            Combinator::ZeroOrMore(Box::new(lower_node(inner, rule_ids)))
+            Combinator::ZeroOrMore(Box::new(lower_node(inner, rule_names)))
         }
         Combinator::OneOrMore(inner) => {
-            Combinator::OneOrMore(Box::new(lower_node(inner, rule_ids)))
+            Combinator::OneOrMore(Box::new(lower_node(inner, rule_names)))
         }
         Combinator::Repeat { node, min, max } => Combinator::Repeat {
-            node: Box::new(lower_node(node, rule_ids)),
+            node: Box::new(lower_node(node, rule_names)),
             min: *min,
             max: *max,
         },
-        Combinator::And(inner) => Combinator::And(Box::new(lower_node(inner, rule_ids))),
-        Combinator::Not(inner) => Combinator::Not(Box::new(lower_node(inner, rule_ids))),
+        Combinator::And(inner) => Combinator::And(Box::new(lower_node(inner, rule_names))),
+        Combinator::Not(inner) => Combinator::Not(Box::new(lower_node(inner, rule_names))),
         Combinator::Eventually(target) => {
-            Combinator::Eventually(Box::new(lower_node(target, rule_ids)))
+            Combinator::Eventually(Box::new(lower_node(target, rule_names)))
         }
         Combinator::RepeatUntil { node, until } => Combinator::RepeatUntil {
-            node: Box::new(lower_node(node, rule_ids)),
-            until: Box::new(lower_node(until, rule_ids)),
+            node: Box::new(lower_node(node, rule_names)),
+            until: Box::new(lower_node(until, rule_names)),
         },
         Combinator::Recognize(inner) => {
-            Combinator::Recognize(Box::new(lower_node(inner, rule_ids)))
+            Combinator::Recognize(Box::new(lower_node(inner, rule_names)))
         }
         Combinator::Label { node, label } => Combinator::Label {
-            node: Box::new(lower_node(node, rule_ids)),
+            node: Box::new(lower_node(node, rule_names)),
             label: label.clone(),
         },
     };
@@ -144,7 +151,7 @@ fn lower_node<N: Display + Hash + Eq>(
     }
 }
 
-impl<N: Display + Hash + Eq + Clone> Compiler<N> for InterpreterCompiler {
+impl<N: PartialEq + Clone> Compiler<N> for InterpreterCompiler {
     type Program = Interpreter<N>;
     type Error = CompileError<N>;
 
@@ -152,20 +159,17 @@ impl<N: Display + Hash + Eq + Clone> Compiler<N> for InterpreterCompiler {
         parser.validate().map_err(CompileError::Validation)?;
         let entry = parser.entry().cloned().ok_or(CompileError::NoEntry)?;
 
-        let mut rule_names = Vec::with_capacity(parser.len());
-        let mut rule_ids = HashMap::with_capacity(parser.len());
-        for (idx, (name, _)) in parser.rules().enumerate() {
-            rule_names.push(name.clone());
-            rule_ids.insert(name.clone(), idx);
-        }
+        let rule_names: Vec<N> = parser.rules().map(|(name, _)| name.clone()).collect();
 
         let mut compiled_rules = Vec::with_capacity(rule_names.len());
-        for name in &rule_names {
-            let node = parser.get_rule(name).expect("validated rule exists");
-            compiled_rules.push(lower_node(node, &rule_ids));
+        for (_, node) in parser.rules() {
+            compiled_rules.push(lower_node(node, &rule_names));
         }
 
-        let entry_id = rule_ids[&entry];
+        let entry_id = rule_names
+            .iter()
+            .position(|n| n == &entry)
+            .expect("validated entry exists");
         Ok(Interpreter {
             parser,
             entry,
@@ -176,7 +180,7 @@ impl<N: Display + Hash + Eq + Clone> Compiler<N> for InterpreterCompiler {
     }
 }
 
-impl<N: Display + Hash + Eq + Clone> Program<N> for Interpreter<N> {
+impl<N: Clone> Program<N> for Interpreter<N> {
     type Output<'a>
         = InterpreterOutput<'a, N>
     where
@@ -205,7 +209,7 @@ impl<N: Display + Hash + Eq + Clone> Program<N> for Interpreter<N> {
 ///
 /// Committed events are yielded incrementally as soon as no active backtracking frame can roll
 /// them back, while speculative subtrees run recursively for low overhead.
-pub struct InterpreterOutput<'a, N: Display + Hash> {
+pub struct InterpreterOutput<'a, N> {
     rule_names: &'a [N],
     rules: &'a [Node<usize>],
     input: &'a [u8],
@@ -219,7 +223,7 @@ pub struct InterpreterOutput<'a, N: Display + Hash> {
     finished: bool,
 }
 
-impl<N: Display + Hash + fmt::Debug> fmt::Debug for InterpreterOutput<'_, N> {
+impl<N> fmt::Debug for InterpreterOutput<'_, N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InterpreterOutput")
             .field("ready_len", &self.ready.len())
@@ -275,7 +279,7 @@ enum Frame<'a> {
     },
 }
 
-impl<'a, N: Display + Hash + Eq + Clone> InterpreterOutput<'a, N> {
+impl<'a, N: Clone> InterpreterOutput<'a, N> {
     #[inline]
     fn flush_speculative(&mut self) {
         for ev in self.speculative.drain(..) {
@@ -544,7 +548,7 @@ impl<'a, N: Display + Hash + Eq + Clone> InterpreterOutput<'a, N> {
                 if result.is_none() {
                     let err = ParseError {
                         location: self.furthest_error,
-                        expected: std::mem::take(&mut self.expected),
+                        expected: core::mem::take(&mut self.expected),
                     };
                     self.ready.push_back(Err(err));
                 }
@@ -1075,7 +1079,7 @@ impl<'a, N: Display + Hash + Eq + Clone> InterpreterOutput<'a, N> {
     }
 }
 
-impl<N: Display + Hash + Eq + Clone> Iterator for InterpreterOutput<'_, N> {
+impl<N: Clone> Iterator for InterpreterOutput<'_, N> {
     type Item = Result<Event<N>, ParseError>;
 
     #[inline]
@@ -1108,7 +1112,7 @@ impl<N: Display + Hash + Eq + Clone> Iterator for InterpreterOutput<'_, N> {
     }
 }
 
-impl<N: Display + Hash + Eq + Clone> ProgramOutput<N> for InterpreterOutput<'_, N> {
+impl<N: Clone> ProgramOutput<N> for InterpreterOutput<'_, N> {
     type Error = ParseError;
 }
 
@@ -1125,7 +1129,7 @@ fn decode_utf8_char(bytes: &[u8]) -> Option<(char, usize)> {
         _ => return None,
     };
     let slice = bytes.get(..width)?;
-    let s = std::str::from_utf8(slice).ok()?;
+    let s = core::str::from_utf8(slice).ok()?;
     let ch = s.chars().next()?;
     Some((ch, width))
 }
@@ -1133,6 +1137,7 @@ fn decode_utf8_char(bytes: &[u8]) -> Option<(char, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn interpreter_handles_mixed_raw_bytes_and_unicode_with_silent_nodes() {
