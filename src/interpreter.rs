@@ -4,6 +4,7 @@ use std::vec::IntoIter;
 
 use crate::atom::{Atom, BytePattern, UnicodePattern};
 use crate::combinator::{Combinator, Node};
+use crate::compiler::Compiler;
 use crate::output::{Event, Location, ProgramOutput, Span};
 use crate::parser_set::{ParserSet, ValidationError};
 use crate::program::Program;
@@ -82,18 +83,33 @@ impl<N: Display + Hash> ProgramOutput<N> for InterpreterOutput<N> {
     type Error = ParseError;
 }
 
-impl<N: Display + Hash + Eq + Clone> Program<N> for Interpreter<N> {
+/// Compiler that validates a [`ParserSet`] and constructs an [`Interpreter`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct InterpreterCompiler;
+
+impl InterpreterCompiler {
+    /// Creates a new [`InterpreterCompiler`].
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl<N: Display + Hash + Eq + Clone> Compiler<N> for InterpreterCompiler {
+    type Program = Interpreter<N>;
     type Error = CompileError<N>;
+
+    fn compile(&self, parser: ParserSet<N>) -> Result<Self::Program, Self::Error> {
+        parser.validate().map_err(CompileError::Validation)?;
+        let entry = parser.entry().cloned().ok_or(CompileError::NoEntry)?;
+        Ok(Interpreter { parser, entry })
+    }
+}
+
+impl<N: Display + Hash + Eq + Clone> Program<N> for Interpreter<N> {
     type Output<'a>
         = InterpreterOutput<N>
     where
         Self: 'a;
-
-    fn from_parser(parser: ParserSet<N>) -> Result<Self, Self::Error> {
-        parser.validate().map_err(CompileError::Validation)?;
-        let entry = parser.entry().cloned().ok_or(CompileError::NoEntry)?;
-        Ok(Self { parser, entry })
-    }
 
     fn run<'a>(&'a self, input: &'a [u8]) -> Self::Output<'a> {
         let mut runner = Runner {
@@ -402,7 +418,9 @@ mod tests {
             ]),
         );
 
-        let interp: Interpreter<_> = set.into_program().expect("valid grammar");
+        let interp = set
+            .compile_with(&InterpreterCompiler)
+            .expect("valid grammar");
         let events: Vec<_> = interp
             .run(b"\x89P:abc")
             .collect::<Result<Vec<_>, _>>()
@@ -445,7 +463,7 @@ mod tests {
         let mut no_entry: ParserSet<&str> = ParserSet::new();
         no_entry.add_rule("a", Node::unicode(UnicodePattern::Char('a')));
         assert_eq!(
-            no_entry.into_program::<Interpreter<_>>().unwrap_err(),
+            no_entry.compile_with(&InterpreterCompiler).unwrap_err(),
             CompileError::NoEntry
         );
 
@@ -458,7 +476,9 @@ mod tests {
             ]),
         );
 
-        let interp: Interpreter<_> = set.into_program().expect("valid grammar");
+        let interp = set
+            .compile_with(&InterpreterCompiler)
+            .expect("valid grammar");
         let err = interp
             .run(b"hi!")
             .collect::<Result<Vec<_>, _>>()

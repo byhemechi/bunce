@@ -248,7 +248,7 @@ mod tests {
     use super::*;
     use crate::atom::UnicodePattern;
     use crate::combinator::Node;
-    use crate::interpreter::Interpreter;
+    use crate::interpreter::InterpreterCompiler;
     use crate::parser_set::ParserSet;
     use crate::program::Program;
     use std::vec::IntoIter;
@@ -286,7 +286,9 @@ mod tests {
             ]),
         );
 
-        let interp: Interpreter<_> = set.into_program().expect("valid grammar");
+        let interp = set
+            .compile_with(&InterpreterCompiler)
+            .expect("valid grammar");
         let input = "ab=cd";
         let tree = interp.run(input.as_bytes()).into_tree().expect("valid tree");
 

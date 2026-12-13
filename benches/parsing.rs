@@ -6,10 +6,10 @@ use std::hint::black_box;
 use std::path::Path;
 
 #[cfg(feature = "cranelift")]
-use bunce::JitProgram;
-use bunce::{Interpreter, Program, ProgramOutput};
+use bunce::JitCompiler;
+use bunce::{Compiler, InterpreterCompiler, Program, ProgramOutput};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use fluent::{FluentRule, build_fluent_parser_set};
+use fluent::build_fluent_parser_set;
 
 const RESOURCE_FILES: &[&str] = &["simple.ftl", "menubar.ftl", "preferences.ftl"];
 const CONTEXT_DIRS: &[&str] = &["browser", "preferences"];
@@ -52,13 +52,13 @@ fn load_contexts() -> Vec<(&'static str, Vec<Vec<u8>>)> {
 
 fn bench_parse_resource(c: &mut Criterion) {
     let resources = load_resources();
-    let interp: Interpreter<FluentRule> = build_fluent_parser_set()
-        .into_program()
+    let interp = InterpreterCompiler
+        .compile(build_fluent_parser_set())
         .expect("Fluent grammar should compile for interpreter");
 
     #[cfg(feature = "cranelift")]
-    let jit: JitProgram<FluentRule> = build_fluent_parser_set()
-        .into_program()
+    let jit = JitCompiler::new()
+        .compile(build_fluent_parser_set())
         .expect("Fluent grammar should JIT-compile");
 
     let mut events_group = c.benchmark_group("parse_resource");
@@ -128,13 +128,13 @@ fn bench_parse_resource(c: &mut Criterion) {
 
 fn bench_parse_ctx(c: &mut Criterion) {
     let contexts = load_contexts();
-    let interp: Interpreter<FluentRule> = build_fluent_parser_set()
-        .into_program()
+    let interp = InterpreterCompiler
+        .compile(build_fluent_parser_set())
         .expect("Fluent grammar should compile for interpreter");
 
     #[cfg(feature = "cranelift")]
-    let jit: JitProgram<FluentRule> = build_fluent_parser_set()
-        .into_program()
+    let jit = JitCompiler::new()
+        .compile(build_fluent_parser_set())
         .expect("Fluent grammar should JIT-compile");
 
     let mut events_group = c.benchmark_group("parse_ctx");
@@ -204,8 +204,8 @@ fn bench_compile_fluent(c: &mut Criterion) {
 
     group.bench_function("interpreter", |b| {
         b.iter(|| {
-            let program: Interpreter<FluentRule> = black_box(parser_set.clone())
-                .into_program()
+            let program = InterpreterCompiler
+                .compile(black_box(parser_set.clone()))
                 .expect("valid grammar");
             black_box(program)
         });
@@ -213,9 +213,10 @@ fn bench_compile_fluent(c: &mut Criterion) {
 
     #[cfg(feature = "cranelift")]
     group.bench_function("cranelift_jit", |b| {
+        let compiler = JitCompiler::new();
         b.iter(|| {
-            let program: JitProgram<FluentRule> = black_box(parser_set.clone())
-                .into_program()
+            let program = compiler
+                .compile(black_box(parser_set.clone()))
                 .expect("valid grammar");
             black_box(program)
         });

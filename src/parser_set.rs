@@ -4,7 +4,7 @@ use std::hash::Hash;
 
 use crate::atom::{Atom, BytePattern, UnicodePattern};
 use crate::combinator::{Combinator, Node};
-use crate::program::Program;
+use crate::compiler::Compiler;
 
 /// Validation errors returned by [`ParserSet::validate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,9 +109,9 @@ impl<N: Display + Hash> ParserSet<N> {
         self.rules.iter()
     }
 
-    /// Consumes this parser set and constructs a backend [`Program`].
-    pub fn into_program<P: Program<N>>(self) -> Result<P, P::Error> {
-        P::from_parser(self)
+    /// Consumes this parser set and compiles it using the given [`Compiler`].
+    pub fn compile_with<C: Compiler<N>>(self, compiler: &C) -> Result<C::Program, C::Error> {
+        compiler.compile(self)
     }
 }
 

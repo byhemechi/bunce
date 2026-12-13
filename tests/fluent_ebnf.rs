@@ -2,7 +2,8 @@
 mod fluent;
 
 use bunce::{
-    Atom, Combinator, Event, Interpreter, Program, ProgramOutput, Span, Tree, UnicodePattern,
+    Atom, Combinator, Event, InterpreterCompiler, Program, ProgramOutput, Span, Tree,
+    UnicodePattern,
 };
 use fluent::{FluentRule, build_fluent_parser_set};
 
@@ -91,8 +92,8 @@ fn fluent_ebnf_unicode_escape_and_any_char_use_unicode_atoms() {
 #[test]
 fn interpreter_parses_fluent_example_file() {
     let input = include_str!("fluent_example.ftl");
-    let program: Interpreter<FluentRule> = build_fluent_parser_set()
-        .into_program()
+    let program = build_fluent_parser_set()
+        .compile_with(&InterpreterCompiler)
         .expect("Fluent grammar should compile");
 
     let events: Vec<Event<FluentRule>> = program
@@ -191,8 +192,8 @@ fn interpreter_parses_fluent_example_file() {
 #[test]
 fn tree_materializes_fluent_example_hierarchy() {
     let input = include_str!("fluent_example.ftl");
-    let program: Interpreter<FluentRule> = build_fluent_parser_set()
-        .into_program()
+    let program = build_fluent_parser_set()
+        .compile_with(&InterpreterCompiler)
         .expect("Fluent grammar should compile");
 
     let tree: Tree<FluentRule> = program
@@ -246,14 +247,14 @@ fn tree_materializes_fluent_example_hierarchy() {
 #[cfg(feature = "cranelift")]
 #[test]
 fn cranelift_jit_matches_interpreter_on_fluent_example() {
-    use bunce::JitProgram;
+    use bunce::JitCompiler;
 
     let input = include_str!("fluent_example.ftl");
-    let interp: Interpreter<FluentRule> = build_fluent_parser_set()
-        .into_program()
+    let interp = build_fluent_parser_set()
+        .compile_with(&InterpreterCompiler)
         .expect("Fluent grammar should compile for interpreter");
-    let jit: JitProgram<FluentRule> = build_fluent_parser_set()
-        .into_program()
+    let jit = build_fluent_parser_set()
+        .compile_with(&JitCompiler::new())
         .expect("Fluent grammar should JIT-compile with Cranelift");
 
     let interp_tree = interp

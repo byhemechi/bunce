@@ -1,5 +1,6 @@
 pub mod atom;
 pub mod combinator;
+pub mod compiler;
 pub mod interpreter;
 #[cfg(feature = "cranelift")]
 pub mod jit;
@@ -10,9 +11,12 @@ pub mod tree;
 
 pub use atom::{Atom, BytePattern, UnicodePattern};
 pub use combinator::{Combinator, Node};
-pub use interpreter::{CompileError, Interpreter, InterpreterOutput, ParseError};
+pub use compiler::Compiler;
+pub use interpreter::{
+    CompileError, Interpreter, InterpreterCompiler, InterpreterOutput, ParseError,
+};
 #[cfg(feature = "cranelift")]
-pub use jit::{JitError, JitOutput, JitProgram};
+pub use jit::{JitCompiler, JitError, JitOutput, JitProgram, OptLevel};
 pub use output::{Event, Location, ProgramOutput, Span};
 pub use parser_set::{ParserSet, ValidationError};
 pub use program::Program;

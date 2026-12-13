@@ -10,12 +10,13 @@
 - `src/lib.rs` — Module declarations and public re-exports.
 - `src/atom.rs` — Raw-byte (`BytePattern`) and Unicode (`UnicodePattern`) terminal atoms (`Atom`).
 - `src/combinator.rs` — Combinator expressions (`Combinator<N>`) and `Node<N>` builders / `Display` formatting.
-- `src/parser_set.rs` — `ParserSet<N>`, `ValidationError<N>`, grammar validation, and `into_program`.
-- `src/program.rs` — `Program<N>` trait for backend programs constructed from a `ParserSet<N>`.
+- `src/parser_set.rs` — `ParserSet<N>`, `ValidationError<N>`, grammar validation, and `compile_with`.
+- `src/compiler.rs` — `Compiler<N>` trait for backend compilers that lower a `ParserSet<N>` into a `Program<N>`.
+- `src/program.rs` — `Program<N>` trait for executable backend programs streaming `ProgramOutput<N>`.
 - `src/output.rs` — `Location`, `Span`, `Event<N>`, and the fallible `ProgramOutput<N>` iterator trait.
 - `src/tree.rs` — `Tree<N>`, `TreeNode<N>`, and `TreeError<N, E>` for materializing a parse tree from any `ProgramOutput<N>`.
-- `src/interpreter.rs` — `Interpreter<N>` backtracking PEG backend implementing `Program<N>`, plus `InterpreterOutput<N>`, `CompileError<N>`, and `ParseError`.
-- `src/jit.rs` — `JitProgram<N>` Cranelift JIT-compiled backend implementing `Program<N>` (gated behind `#[cfg(feature = "cranelift")]`), plus `JitOutput<N>` and `JitError<N>`.
+- `src/interpreter.rs` — `InterpreterCompiler` and `Interpreter<N>` backtracking PEG backend, plus `InterpreterOutput<N>`, `CompileError<N>`, and `ParseError`.
+- `src/jit.rs` — `JitCompiler` (`OptLevel`) and `JitProgram<N>` Cranelift JIT-compiled backend (gated behind `#[cfg(feature = "cranelift")]`), plus `JitOutput<N>` and `JitError<N>`.
 - `tests/common/fluent.rs` — Shared 46-rule Fluent (FTL) EBNF grammar definition used by integration tests and benchmarks.
 - `tests/fluent_ebnf.rs` — Integration test verifying the Fluent (FTL) EBNF grammar and parsing `tests/fluent_example.ftl` via `Interpreter` and `JitProgram`.
 - `tests/fluent_example.ftl` — Example Fluent (FTL) input file used by tests and benchmarks.

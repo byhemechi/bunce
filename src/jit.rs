@@ -15,6 +15,7 @@ use cranelift_module::{FuncId, Linkage, Module};
 
 use crate::atom::{Atom, BytePattern, UnicodePattern};
 use crate::combinator::{Combinator, Node};
+use crate::compiler::Compiler;
 use crate::interpreter::ParseError;
 use crate::output::{Event, Location, ProgramOutput, Span};
 use crate::parser_set::{ParserSet, ValidationError};
@@ -81,18 +82,70 @@ impl<N: Display + Hash + fmt::Debug> fmt::Debug for JitProgram<N> {
     }
 }
 
-impl<N: Display + Hash + Eq + Clone> Program<N> for JitProgram<N> {
+/// Optimization level passed to Cranelift by [`JitCompiler`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OptLevel {
+    /// No optimizations (fastest compilation).
+    None,
+    /// Optimize for execution speed.
+    #[default]
+    Speed,
+    /// Optimize for both execution speed and code size.
+    SpeedAndSize,
+}
+
+impl OptLevel {
+    fn as_cranelift_str(self) -> &'static str {
+        match self {
+            OptLevel::None => "none",
+            OptLevel::Speed => "speed",
+            OptLevel::SpeedAndSize => "speed_and_size",
+        }
+    }
+}
+
+/// Configurable Cranelift JIT [`Compiler`] producing [`JitProgram`] instances.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct JitCompiler {
+    opt_level: OptLevel,
+}
+
+impl JitCompiler {
+    /// Creates a new [`JitCompiler`] with the default optimization level ([`OptLevel::Speed`]).
+    pub const fn new() -> Self {
+        Self {
+            opt_level: OptLevel::Speed,
+        }
+    }
+
+    /// Sets the Cranelift optimization level.
+    pub const fn with_opt_level(mut self, opt_level: OptLevel) -> Self {
+        self.opt_level = opt_level;
+        self
+    }
+
+    /// Returns the configured Cranelift optimization level.
+    pub const fn opt_level(&self) -> OptLevel {
+        self.opt_level
+    }
+}
+
+impl<N: Display + Hash + Eq + Clone> Compiler<N> for JitCompiler {
+    type Program = JitProgram<N>;
     type Error = JitError<N>;
+
+    fn compile(&self, parser: ParserSet<N>) -> Result<Self::Program, Self::Error> {
+        parser.validate().map_err(JitError::Validation)?;
+        let entry = parser.entry().cloned().ok_or(JitError::NoEntry)?;
+        compile_parser(&parser, &entry, self.opt_level)
+    }
+}
+
+impl<N: Display + Hash + Eq + Clone> Program<N> for JitProgram<N> {
     type Output<'a>
         = JitOutput<N>
     where
         Self: 'a;
-
-    fn from_parser(parser: ParserSet<N>) -> Result<Self, Self::Error> {
-        parser.validate().map_err(JitError::Validation)?;
-        let entry = parser.entry().cloned().ok_or(JitError::NoEntry)?;
-        compile_parser(&parser, &entry)
-    }
 
     fn run<'a>(&'a self, input: &'a [u8]) -> Self::Output<'a> {
         let mut raw_events: Vec<RawEvent> = Vec::new();
@@ -305,8 +358,12 @@ struct RuntimeFuncs {
 fn compile_parser<N: Display + Hash + Eq + Clone>(
     parser: &ParserSet<N>,
     entry: &N,
+    opt_level: OptLevel,
 ) -> Result<JitProgram<N>, JitError<N>> {
     let mut flag_builder = settings::builder();
+    flag_builder
+        .set("opt_level", opt_level.as_cranelift_str())
+        .map_err(|e| JitError::Cranelift(e.to_string()))?;
     flag_builder
         .set("use_colocated_libcalls", "false")
         .map_err(|e| JitError::Cranelift(e.to_string()))?;
@@ -1369,7 +1426,7 @@ impl<'a, 'b, N: Display + Hash + Eq> RuleCompiler<'a, 'b, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::interpreter::Interpreter;
+    use crate::interpreter::InterpreterCompiler;
 
     #[test]
     fn jit_matches_interpreter_on_mixed_bytes_and_unicode() {
@@ -1397,8 +1454,13 @@ mod tests {
             ]),
         );
 
-        let interp: Interpreter<_> = set.clone().into_program().expect("valid grammar");
-        let jit: JitProgram<_> = set.into_program().expect("JIT compiles");
+        let interp = set
+            .clone()
+            .compile_with(&InterpreterCompiler)
+            .expect("valid grammar");
+        let jit = set
+            .compile_with(&JitCompiler::new().with_opt_level(OptLevel::Speed))
+            .expect("JIT compiles");
 
         let mut input = vec![0x89, 0x50, b':'];
         input.extend_from_slice("abc🚀".as_bytes());
@@ -1420,7 +1482,7 @@ mod tests {
         let mut no_entry: ParserSet<&str> = ParserSet::new();
         no_entry.add_rule("a", Node::unicode(UnicodePattern::Char('a')));
         assert!(matches!(
-            no_entry.into_program::<JitProgram<_>>(),
+            no_entry.compile_with(&JitCompiler::new()),
             Err(JitError::NoEntry)
         ));
 
@@ -1433,7 +1495,9 @@ mod tests {
             ]),
         );
 
-        let jit: JitProgram<_> = set.into_program().expect("JIT compiles");
+        let jit = set
+            .compile_with(&JitCompiler::new().with_opt_level(OptLevel::None))
+            .expect("JIT compiles");
         let err = jit
             .run(b"hi!")
             .collect::<Result<Vec<_>, _>>()
