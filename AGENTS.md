@@ -7,13 +7,18 @@
 ## Repository Layout
 
 - `Cargo.toml` — Crate manifest (`bunce`, Rust 2024 edition).
-- `src/lib.rs` — Core parser-combinator set data structures, `Display` implementations, builders, validation, and unit tests.
+- `src/lib.rs` — Module declarations and public re-exports.
+- `src/atom.rs` — Raw-byte (`BytePattern`) and Unicode (`UnicodePattern`) terminal atoms (`Atom`).
+- `src/combinator.rs` — Combinator expressions (`Combinator<N>`) and `Node<N>` builders / `Display` formatting.
+- `src/parser_set.rs` — `ParserSet<N>`, `ValidationError<N>`, grammar validation, and `into_program`.
+- `src/program.rs` — `Program<N>` trait for backend programs constructed from a `ParserSet<N>`.
+- `src/output.rs` — `Location`, `Span`, `Event<N>`, and the fallible `ProgramOutput<N>` iterator trait.
 - `tests/fluent_ebnf.rs` — Integration test modeling the full 46-rule Fluent (FTL) EBNF grammar using `ParserSet<FluentRule>`.
 
-## Core Architecture (`src/lib.rs`)
+## Core Architecture
 
 - **Generic rule names (`N: Display + Hash`)**:
-  - `ParserSet<N>`, `Node<N>`, `Combinator<N>`, and `ValidationError<N>` require `N: Display + Hash`.
+  - `ParserSet<N>`, `Node<N>`, `Combinator<N>`, `ValidationError<N>`, `Program<N>`, `Event<N>`, and `ProgramOutput<N>` require `N: Display + Hash`.
   - Lookup/mutation methods on `ParserSet<N>` and `PartialEq`/`Eq` additionally require `N: Eq`; `ParserSet::validate` requires `N: Eq + Clone`.
 - **Dual-mode terminals (`Atom`)**:
   - `Atom::RawBytes(BytePattern)` — `Any`, `Byte(u8)`, `Bytes(Vec<u8>)`, `Range(RangeInclusive<u8>)`, `OneOf(Vec<u8>)`.
